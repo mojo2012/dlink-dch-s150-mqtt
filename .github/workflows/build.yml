@@ -1,0 +1,26 @@
+name: build
+on: [push, pull_request]
+jobs:
+  daemon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y qemu-user-static
+      - run: pip install ziglang==0.17.1
+      - name: Daemon fuer MIPS bauen
+        run: |
+          mkdir -p build
+          python3 -m ziglang cc -target mips-linux-musleabi -mcpu=mips32r2 -msoft-float -static -Os -s \
+            -DVERSION="\"$(cat VERSION)\"" -o build/dchmqttd src/dchmqttd.c
+          file build/dchmqttd
+      - name: Startet unter QEMU
+        run: |
+          echo setup > /tmp/mode
+          printf ' 39: 1 ATH GPIO  PIR Motion Detection\n' > /tmp/irq
+          DCH_CFG=/tmp/cfg DCH_MODE=/tmp/mode DCH_IRQ=/tmp/irq DCH_PORT=8080 DCH_STDERR=1 DCH_NOREBOOT=1 \
+            timeout 5 qemu-mips-static build/dchmqttd & sleep 3
+          curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/ | grep 401
+      - name: Shell-Skripte pruefen
+        run: for f in overlay/usr/sbin/*.sh build.sh; do sh -n "$f" || bash -n "$f"; done
+      - uses: actions/upload-artifact@v4
+        with: { name: dchmqttd, path: build/dchmqttd }

@@ -1,0 +1,8 @@
+# Keine D-Link-Firmware und keine daraus erzeugten Images einchecken!
+*.bin
+*.zip
+firmware/*
+!firmware/README.md
+out/
+build/
+__pycache__/
