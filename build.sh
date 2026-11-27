@@ -16,7 +16,7 @@ info() { echo "==> $*"; }
 
 [ $# -ge 1 ] || { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 IN=$1
-OUT=${2:-$HERE/out/DCHS150_MOD_mqtt_v$VERSION.bin}
+OUT=${2:-$HERE/build/DCHS150_MOD_mqtt_v$VERSION.bin}
 [ -f "$IN" ] || die "Datei nicht gefunden: $IN"
 
 for c in python3 unsquashfs mksquashfs unzip; do
@@ -49,7 +49,7 @@ python3 "$HERE/dchpack.py" info "$BIN"
 
 # Daemon bauen (statisch, MIPS32r2 big endian, soft-float, musl)
 DAEMON="$HERE/build/dchmqttd"
-if [ ! -x "$DAEMON" ] || [ "$HERE/src/dchmqttd.c" -nt "$DAEMON" ] || [ "$HERE/VERSION" -nt "$DAEMON" ]; then
+if [ ! -x "$DAEMON" ] || [ "$HERE/src/dchmqttd.c" -nt "$DAEMON" ] || [ "$HERE/src/ui.html" -nt "$DAEMON" ] || [ "$HERE/VERSION" -nt "$DAEMON" ]; then
   if [ -z "${ZIG:-}" ]; then
     if command -v zig >/dev/null; then ZIG=zig
     elif python3 -c 'import ziglang' 2>/dev/null; then ZIG="python3 -m ziglang"
@@ -57,8 +57,9 @@ if [ ! -x "$DAEMON" ] || [ "$HERE/src/dchmqttd.c" -nt "$DAEMON" ] || [ "$HERE/VE
   fi
   info "Kompiliere dchmqttd mit $ZIG"
   mkdir -p "$HERE/build"
+  python3 "$HERE/tools/embed.py" "$HERE/src/ui.html" APP_HTML > "$HERE/build/ui_html.h"
   $ZIG cc -target mips-linux-musleabi -mcpu=mips32r2 -msoft-float -static -Os -s \
-      -DVERSION="\"$VERSION\"" -o "$DAEMON" "$HERE/src/dchmqttd.c"
+      -DVERSION="\"$VERSION\"" -I"$HERE/build" -o "$DAEMON" "$HERE/src/dchmqttd.c"
 fi
 
 info "Entpacke Original"
@@ -69,15 +70,16 @@ info "Fuege Mod-Dateien hinzu"
 install -m 755 "$DAEMON" "$R/usr/sbin/dchmqttd"
 for f in "$HERE"/overlay/usr/sbin/*; do install -m 755 "$f" "$R/usr/sbin/"; done
 echo "$VERSION" > "$R/version.mod"
-grep -q mod_boot.sh "$R/etc/rc.d/rcS" || cat >> "$R/etc/rc.d/rcS" <<'RCS'
-
-# ---- DCH-S150 Mod: MQTT-Bewegungsmelder ----
-/usr/sbin/mod_boot.sh </dev/null >/dev/null 2>&1 &
-RCS
+# Den D-Link-Start (control_center) durch das eigene Init-Skript ersetzen
+RCS="$R/etc/rc.d/rcS"
+grep -q '^control_center &$' "$RCS" || die "rcS: Zeile 'control_center &' nicht gefunden"
+sed -e 's|^control_center &$|/usr/sbin/mod_init.sh </dev/null >/dev/null 2>\&1 \& # DCH-S150 Mod, ersetzt control_center|' "$RCS" > "$TMP/rcS"
+cat "$TMP/rcS" > "$RCS"
+grep -q '^/usr/sbin/mod_init.sh' "$RCS" || die "rcS konnte nicht angepasst werden"
 
 info "Packe neues Image"
 mkdir -p "$(dirname "$OUT")"
-python3 "$HERE/dchpack.py" pack "$BIN" "$R" "$OUT"
+python3 "$HERE/dchpack.py" pack "$BIN" "$R" "$OUT" --mod-version "$VERSION"
 
 info "Aenderungen gegenueber dem Original:"
 python3 "$HERE/dchpack.py" diff "$BIN" "$OUT"

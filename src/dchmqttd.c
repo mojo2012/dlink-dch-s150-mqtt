@@ -7,7 +7,8 @@
  *                                <base>/status  online|offline (retained, Last Will)
  *  - stellt die Uhr per SNTP
  *  - Webserver: passwortgeschuetzte Konfigurationsseite + REST (/api/status, /api/motion)
- *  - Reset-Knopf (Interrupt "Reset Factory Default"): WLAN-Daten loeschen, Neustart
+ *  - Reset-Knopf (Interrupt "Reset Factory Default"): alle Einstellungen loeschen, Neustart
+ *  - Firmware-Update ueber die Weboberflaeche (/upload pruefen, /flash schreiben)
  *
  * Statisch gebaut mit: zig cc -target mips-linux-musleabi -mcpu=mips32r2 -msoft-float -static
  */
@@ -28,6 +29,9 @@
 #include <sys/select.h>
 #include <sys/ioctl.h>
 #include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <mtd/mtd-user.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -35,11 +39,12 @@
 #include <netdb.h>
 
 #ifndef VERSION
-#define VERSION "1.0.0"
+#define VERSION "1.6.2"
 #endif
 
 /* ------------------------------------------------------------------ Pfade */
-static const char *P_CFG, *P_IRQ, *P_STACONF, *P_MODE, *P_PIRSENS, *P_ACTIVE;
+static const char *P_CFG, *P_IRQ, *P_STACONF, *P_MODE, *P_PIRSENS, *P_ACTIVE, *P_LED;
+static const char *P_FAILLOG, *P_FAILCOUNT, *P_MTDK, *P_MTDR, *P_FWTMP;
 static int HTTP_PORT, NOREBOOT;
 
 static const char *envor(const char *k, const char *d) { const char *v = getenv(k); return v && *v ? v : d; }
@@ -57,17 +62,19 @@ static void logm(const char *fmt, ...) {
 typedef struct {
     char wifi_ssid[64], wifi_psk[80];
     char mqtt_host[128], mqtt_user[64], mqtt_pass[80], mqtt_topic[128];
-    char ntp_server[128], ui_pass[80];
-    int mqtt_port, off_delay, pir_sens, api_public, telnet, pass_changed;
+    char ntp_server[128], ui_pass[80], hostname[40];
+    int mqtt_port, off_delay, pir_sens, api_public, telnet, pass_changed, led_off, led_motion;
 } cfg_t;
 static cfg_t cfg;
 
 static void cfg_defaults(cfg_t *c, const char *mac4) {
     memset(c, 0, sizeof *c);
-    c->mqtt_port = 1883; c->off_delay = 30;
+    c->mqtt_port = 1883; c->off_delay = 30; c->pir_sens = 50;
     snprintf(c->mqtt_topic, sizeof c->mqtt_topic, "dch-s150/%s", mac4);
     strcpy(c->ntp_server, "pool.ntp.org");
     strcpy(c->ui_pass, "admin");
+    snprintf(c->hostname, sizeof c->hostname, "dch-s150-%s", mac4);
+    for (char *p = c->hostname; *p; p++) *p = tolower((unsigned char)*p);
 }
 
 #define CFG_STR(n) { #n, c->n, sizeof c->n, NULL }
@@ -77,9 +84,9 @@ struct cfgkey { const char *k; char *s; size_t sz; int *i; };
 static int cfg_keys(cfg_t *c, struct cfgkey *out) {
     struct cfgkey t[] = {
         CFG_STR(wifi_ssid), CFG_STR(wifi_psk), CFG_STR(mqtt_host), CFG_STR(mqtt_user),
-        CFG_STR(mqtt_pass), CFG_STR(mqtt_topic), CFG_STR(ntp_server), CFG_STR(ui_pass),
+        CFG_STR(mqtt_pass), CFG_STR(mqtt_topic), CFG_STR(ntp_server), CFG_STR(ui_pass), CFG_STR(hostname),
         CFG_INT(mqtt_port), CFG_INT(off_delay), CFG_INT(pir_sens), CFG_INT(api_public),
-        CFG_INT(telnet), CFG_INT(pass_changed),
+        CFG_INT(telnet), CFG_INT(pass_changed), CFG_INT(led_off), CFG_INT(led_motion),
     };
     memcpy(out, t, sizeof t);
     return sizeof t / sizeof t[0];
@@ -101,6 +108,7 @@ static void cfg_load(cfg_t *c) {
         }
     }
     fclose(f);
+    if (c->pir_sens < 1 || c->pir_sens > 100) c->pir_sens = 50;   /* alte Configs: 0 hiess "Werkswert" */
 }
 
 static int write_file_atomic(const char *path, const char *data) {
@@ -148,7 +156,7 @@ static int motion;                 /* aktueller Zustand */
 static double last_motion_mono;    /* 0 = noch nie */
 static long long irq_pir = -1, irq_reset = -1;
 static int time_valid;
-static double next_ntp, reset_pending_at, reboot_at;
+static double next_ntp, reboot_at;
 static int mqtt_fd = -1;
 static double mqtt_next_try, mqtt_last_tx, mqtt_last_rx, mqtt_backoff = 5;
 static int http_fd = -1;
@@ -247,7 +255,7 @@ static void status_json(char *b, size_t sz, int full) {
         if (time_valid) o += snprintf(b + o, sz - o, ",\"time\":\"%s\"", now_s);
         o += snprintf(b + o, sz - o, ",\"mode\":\"%s\",\"pir_irq_count\":%lld,\"version\":\"%s\"", mode, irq_pir, VERSION);
     }
-    o += snprintf(b + o, sz - o, ",\"ip\":\"%s\"", ip);
+    o += snprintf(b + o, sz - o, ",\"ip\":\"%s\",\"hostname\":\"%s\"", ip, cfg.hostname);
     if (have_rssi) o += snprintf(b + o, sz - o, ",\"rssi\":%d", rssi);
     snprintf(b + o, sz - o, ",\"uptime\":%ld}", uptime_s());
 }
@@ -382,10 +390,60 @@ static void ntp_sync(void) {
 }
 
 /* ---------------------------------------------------------- PIR / Reset */
+/* Schreibt einen Wert in eine /proc-Datei der D-Link-Treiber - bewusst mit einem einzigen write() statt stdio:
+   musl schreibt beim fclose per writev() mit einem leeren zweiten Puffer, und der LED-Treiber stuerzt bei einem
+   Schreibzugriff der Laenge 0 im Kernel ab (NULL-Zeiger). Das hat dchmqttd in 1.5.0-1.6.0 abstuerzen lassen. */
+static int proc_write(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);   /* O_CREAT/O_TRUNC nur fuer Testdateien */
+    if (fd < 0) return -1;
+    size_t n = strlen(val);
+    int rc = write(fd, val, n) == (ssize_t)n ? 0 : -1;
+    close(fd);
+    return rc;
+}
+
 static void apply_pir_sens(void) {
-    if (cfg.pir_sens <= 0) return;
-    FILE *f = fopen(P_PIRSENS, "w");
-    if (f) { fprintf(f, "%d\n", cfg.pir_sens); fclose(f); logm("PIR-Empfindlichkeit auf %d gesetzt", cfg.pir_sens); }
+    char v[16]; snprintf(v, sizeof v, "%d\n", cfg.pir_sens);
+    if (!proc_write(P_PIRSENS, v)) logm("PIR-Empfindlichkeit auf %d gesetzt", cfg.pir_sens);
+}
+
+/* ------------------------------------------------------------------- LED */
+/* /proc/led_gpio schaltet Farben der zweifarbigen LED zu, statt einen festen Zustand zu setzen (am Geraet ermittelt):
+   2 = aus und Blinken stoppen, 1 = gruen an, 5 = rot an (5+1 = orange), 3/6/7 = gruen/rot/orange blinkend.
+   0 verhaelt sich unvorhersehbar, 8 ist ein Testlauf, nach dem die LED haengt -> beide nie verwenden.
+   Jeder Zustand wird daher als Folge geschrieben, beginnend mit 2. */
+enum { LED_OFF, LED_GREEN, LED_RED, LED_ORANGE, LED_GREEN_BLINK, LED_RED_BLINK, LED_ORANGE_BLINK };
+static const char *const LED_SEQ[] = { "2", "21", "25", "251", "23", "26", "27" };
+static int led_cur = -1;
+static void led_set(int st) {
+    if (st == led_cur || st < 0 || st > LED_ORANGE_BLINK) return;
+    for (const char *p = LED_SEQ[st]; *p; p++) {
+        char v[3] = { *p, '\n', 0 };
+        if (proc_write(P_LED, v)) return;
+    }
+    led_cur = st;
+}
+/* Setup-WLAN: orange blinkend. Client: orange beim Verbinden, rot ohne WLAN, rot blinkend ohne MQTT,
+   im Normalbetrieb gruen (oder aus, falls eingestellt). Optional bei jeder Bewegung 1 s orange. */
+static double led_flash_until;
+static void led_tick(void) {
+    if (!strcmp(mode, "setup")) { led_set(LED_ORANGE_BLINK); return; }
+    if (mono() < led_flash_until) { led_set(LED_ORANGE); return; }
+    char ip[32]; get_ip(ip, sizeof ip);
+    if (!ip[0]) { led_set(uptime_s() < 150 ? LED_ORANGE : LED_RED); return; }
+    if (cfg.mqtt_host[0] && mqtt_fd < 0) { led_set(LED_RED_BLINK); return; }
+    led_set(cfg.led_off ? LED_OFF : LED_GREEN);
+}
+
+/* Reset-Knopf: sofort alle Mod-Einstellungen loeschen (WLAN, MQTT, Passwort, Hostname ...) und neu starten.
+   Ohne Verzoegerung, weil die D-Link-Software auf den Knopf ebenfalls mit einem Neustart reagiert. */
+static void factory_reset(void) {
+    logm("Reset-Knopf: alle Einstellungen werden geloescht");
+    led_set(LED_GREEN_BLINK);
+    unlink(P_CFG); unlink(P_STACONF); unlink(P_FAILLOG); unlink(P_FAILCOUNT);
+    sync();
+    if (mqtt_fd >= 0) mqtt_publish("status", "offline", 1);
+    do_reboot();
 }
 
 static void sensor_tick(void) {
@@ -393,6 +451,7 @@ static void sensor_tick(void) {
     if (!read_irq("PIR Motion Detection", &c)) {
         if (irq_pir >= 0 && c != irq_pir) {
             last_motion_mono = mono();
+            if (cfg.led_motion) { led_flash_until = mono() + 1.0; led_tick(); }
             if (!motion) { motion = 1; logm("Bewegung erkannt"); publish_state(); }
         }
         irq_pir = c;
@@ -401,17 +460,179 @@ static void sensor_tick(void) {
     if (motion && mono() - last_motion_mono >= off) { motion = 0; logm("Keine Bewegung mehr"); publish_state(); }
 
     if (!read_irq("Reset Factory Default", &c)) {
-        if (irq_reset >= 0 && c != irq_reset && !reset_pending_at) {
-            logm("Reset-Knopf: WLAN-Daten werden geloescht");
-            reset_pending_at = mono() + 2;
-        }
+        if (irq_reset >= 0 && c != irq_reset) factory_reset();
         irq_reset = c;
     }
-    if (reset_pending_at && mono() >= reset_pending_at) {
-        cfg.wifi_ssid[0] = cfg.wifi_psk[0] = 0;
-        cfg_save(&cfg); write_staconf(&cfg);
-        do_reboot();
+}
+
+/* -------------------------------------------------------- Firmware-Update */
+#define FW_HDR 0x48
+#define FW_ROOTFS_OFS 0xE0000
+#define FW_PART_MAX 0x4D0000      /* uImage (mtd7, 0xE0000) + rootfs (mtd8, 0x3F0000) */
+#define FW_ROOTFS_MAX 0x3F0000
+#define FW_UPLOAD_MAX (6 * 1024 * 1024)
+
+static unsigned char *fw_buf;
+static size_t fw_len;
+static char fw_ver[20], fw_modv[32];
+static double flash_at;
+
+static unsigned long be32(const unsigned char *p) { return ((unsigned long)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
+
+/* Prueft ein DCH-S150-Image (Original oder Mod). NULL = ok, sonst Fehlertext. */
+static const char *fw_check(const unsigned char *d, size_t len, char *ver, size_t vsz) {
+    static const char sig[] = "HONEYBEE-FIRMWARE-DCH-S150";
+    if (len < FW_HDR + 64) return "Datei zu klein";
+    if (memcmp(d + 0x10, sig, sizeof sig - 1) || d[0x10 + sizeof sig - 1]) return "kein DCH-S150-Firmware-Image";
+    unsigned long hl = d[0] | (d[1] << 8) | (d[2] << 16) | ((unsigned long)d[3] << 24);
+    unsigned long ck = be32(d + 4), plen = be32(d + 8), rofs = be32(d + 12);
+    if (hl != FW_HDR || plen != len - FW_HDR) return "Header-Laengen stimmen nicht (Datei unvollstaendig?)";
+    if (rofs != FW_ROOTFS_OFS) return "unerwartete Partitionsaufteilung";
+    if (plen > FW_PART_MAX || plen - rofs > FW_ROOTFS_MAX) return "Image zu gross fuer die Flash-Partitionen";
+    unsigned long sum = 0; for (size_t i = FW_HDR; i < len; i++) sum += d[i];
+    if ((sum & 0xffffffffUL) != ck) return "Pruefsumme falsch";
+    const unsigned char *pl = d + FW_HDR;
+    if (be32(pl) != 0x27051956UL) return "kein gueltiger Kernel (uImage) im Image";
+    if (memcmp(pl + rofs, "hsqs", 4)) return "kein gueltiges Root-Dateisystem (SquashFS) im Image";
+    if (ver) { size_t j = 0; for (int i = 0; i < 16 && d[0x30 + i] && j + 1 < vsz; i++) if (isprint(d[0x30 + i])) ver[j++] = d[0x30 + i]; ver[j] = 0; }
+    return NULL;
+}
+
+/* Mod-Version aus der Markierung "DCHMOD:<version>" direkt hinter dem SquashFS (leer = Original von D-Link).
+   Nur nach erfolgreichem fw_check() aufrufen. */
+static void fw_modver(const unsigned char *d, size_t len, char *out, size_t sz) {
+    out[0] = 0;
+    const unsigned char *r = d + FW_HDR + FW_ROOTFS_OFS;
+    size_t rl = len - FW_HDR - FW_ROOTFS_OFS;
+    if (rl < 48) return;
+    unsigned long long used = 0;
+    for (int i = 7; i >= 0; i--) used = (used << 8) | r[40 + i];
+    if (used + 8 > rl || memcmp(r + used, "DCHMOD:", 7)) return;
+    size_t j = 0;
+    for (size_t i = used + 7; i < rl && r[i] && j + 1 < sz && j < 24; i++) if (isprint(r[i])) out[j++] = r[i];
+    out[j] = 0;
+}
+
+/* Sucht eine MTD-Partition anhand ihres Namens in /proc/mtd und prueft die Groesse.
+   Ergebnis "/dev/mtdN" in out; -1, wenn nicht gefunden oder Groesse unerwartet. */
+static int mtd_find(const char *name, unsigned long size, char *out, size_t sz) {
+    FILE *f = fopen("/proc/mtd", "r");
+    if (!f) return -1;
+    char line[128], want[64]; int rc = -1;
+    snprintf(want, sizeof want, "\"%s\"", name);
+    while (fgets(line, sizeof line, f)) {
+        int n; unsigned long psz, es; char nm[64];
+        if (sscanf(line, "mtd%d: %lx %lx %63s", &n, &psz, &es, nm) == 4 && !strcmp(nm, want)) {
+            if (psz == size) { snprintf(out, sz, "/dev/mtd%d", n); rc = 0; }
+            else logm("Flash: Partition %s hat unerwartete Groesse %#lx", name, psz);
+            break;
+        }
     }
+    fclose(f);
+    return rc;
+}
+
+/* Oeffnet eine MTD-Partition; legt den Geraeteknoten bei Bedarf in /tmp an. */
+static int mtd_open(const char *dev) {
+    int fd = open(dev, O_RDWR | O_SYNC);
+    if (fd >= 0 || strncmp(dev, "/dev/mtd", 8)) return fd;
+    int n = atoi(dev + 8);
+    char alt[32]; snprintf(alt, sizeof alt, "/tmp/mtd%d", n);
+    unlink(alt);
+    if (mknod(alt, S_IFCHR | 0600, makedev(90, 2 * n))) return -1;
+    return open(alt, O_RDWR | O_SYNC);
+}
+
+/* Schreibt data auf eine MTD-Partition (loeschen, schreiben, zuruecklesen). Testmodus: normale Datei. */
+static int mtd_write(const char *dev, const unsigned char *data, size_t len) {
+    int fd = mtd_open(dev);
+    if (fd < 0) { logm("Flash: %s nicht zu oeffnen: %s", dev, strerror(errno)); return -1; }
+    struct stat st; fstat(fd, &st);
+    size_t es = 0x10000, total = len;
+    if (S_ISCHR(st.st_mode)) {
+        struct mtd_info_user mi;
+        if (ioctl(fd, MEMGETINFO, &mi)) { logm("Flash: MEMGETINFO %s fehlgeschlagen", dev); close(fd); return -1; }
+        if (len > mi.size) { logm("Flash: Daten groesser als %s", dev); close(fd); return -1; }
+        es = mi.erasesize ? mi.erasesize : 0x10000;
+        total = (len + es - 1) / es * es;
+        for (size_t o = 0; o < total; o += es) {
+            struct erase_info_user ei = { (unsigned)o, (unsigned)es };
+            if (ioctl(fd, MEMERASE, &ei)) { logm("Flash: Loeschen bei %#zx fehlgeschlagen", o); close(fd); return -1; }
+        }
+    } else if (ftruncate(fd, 0)) { close(fd); return -1; }
+    unsigned char *blk = malloc(es), *rb = malloc(es);
+    int ok = blk && rb;
+    lseek(fd, 0, SEEK_SET);
+    for (size_t o = 0; ok && o < total; o += es) {
+        size_t n = len > o ? (len - o < es ? len - o : es) : 0;
+        memset(blk, 0xff, es); if (n) memcpy(blk, data + o, n);
+        if (write(fd, blk, es) != (ssize_t)es) { logm("Flash: Schreibfehler bei %#zx", o); ok = 0; }
+    }
+    lseek(fd, 0, SEEK_SET);
+    for (size_t o = 0; ok && o < len; o += es) {
+        size_t n = len - o < es ? len - o : es;
+        if (read(fd, rb, n) != (ssize_t)n || memcmp(rb, data + o, n)) { logm("Flash: Pruefung bei %#zx fehlgeschlagen", o); ok = 0; }
+    }
+    free(blk); free(rb); close(fd);
+    return ok ? 0 : -1;
+}
+
+/* Eigenstaendiger Flash-Modus: laeuft als Kopie aus /tmp (RAM), damit nichts mehr aus dem Flash nachgeladen wird. */
+static int flash_main(const char *path) {
+    signal(SIGTERM, SIG_IGN); signal(SIGHUP, SIG_IGN); signal(SIGINT, SIG_IGN);
+    led_set(LED_GREEN_BLINK);
+    FILE *f = fopen(path, "rb");
+    if (!f) { logm("Flash: %s fehlt", path); return 1; }
+    fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char *d = malloc(len);
+    if (!d || fread(d, 1, len, f) != (size_t)len) { logm("Flash: Lesefehler"); return 1; }
+    fclose(f);
+    char ver[20];
+    const char *err = fw_check(d, len, ver, sizeof ver);
+    if (err) { logm("Flash abgebrochen: %s", err); return 1; }
+    char mv[32]; fw_modver(d, len, mv, sizeof mv);
+    if (mv[0]) snprintf(ver, sizeof ver, "Mod %s", mv);
+    const unsigned char *pl = d + FW_HDR;
+    size_t plen = len - FW_HDR;
+    /* Partitionen per Name bestimmen (Testumgebung: DCH_MTD_KERNEL/DCH_MTD_ROOTFS gesetzt) */
+    char devk[32], devr[32];
+    if (getenv("DCH_MTD_KERNEL") || getenv("DCH_MTD_ROOTFS")) {
+        snprintf(devk, sizeof devk, "%s", P_MTDK); snprintf(devr, sizeof devr, "%s", P_MTDR);
+    } else if (mtd_find("uImage", FW_ROOTFS_OFS, devk, sizeof devk) || mtd_find("rootfs", FW_ROOTFS_MAX, devr, sizeof devr)) {
+        logm("Flash abgebrochen: Partitionen uImage/rootfs nicht wie erwartet - es wurde nichts geschrieben");
+        return 1;
+    }
+    logm("Flash: schreibe Firmware %s (Root-FS %s, dann Kernel %s) - nicht vom Strom trennen!", ver, devr, devk);
+    int rc = -1;
+    for (int attempt = 0; attempt < 2 && rc; attempt++)
+        rc = mtd_write(devr, pl + FW_ROOTFS_OFS, plen - FW_ROOTFS_OFS);
+    if (!rc) { rc = -1; for (int attempt = 0; attempt < 2 && rc; attempt++) rc = mtd_write(devk, pl, FW_ROOTFS_OFS); }
+    logm(rc ? "Flash FEHLGESCHLAGEN - ggf. Recovery-Modus verwenden" : "Flash erfolgreich, Neustart");
+    sync(); sleep(2);
+    if (NOREBOOT) { logm("(NOREBOOT gesetzt, kein echter Neustart)"); return rc ? 1 : 0; }
+    reboot(RB_AUTOBOOT);
+    return 0;
+}
+
+static void start_flash(void) {
+    logm("Firmware-Update %s%s wird vorbereitet", fw_modv[0] ? "Mod " : "D-Link ", fw_modv[0] ? fw_modv : fw_ver);
+    if (mqtt_fd >= 0) { mqtt_publish("status", "offline", 1); close(mqtt_fd); mqtt_fd = -1; }
+    if (http_fd >= 0) { close(http_fd); http_fd = -1; }
+    led_set(LED_GREEN_BLINK);
+    FILE *f = fopen(P_FWTMP, "wb");
+    if (!f || fwrite(fw_buf, 1, fw_len, f) != fw_len) { logm("Firmware-Update: /tmp voll?"); if (f) fclose(f); flash_at = 0; return; }
+    fclose(f);
+    free(fw_buf); fw_buf = NULL;
+    /* eigene Programmdatei nach /tmp kopieren und von dort im Flash-Modus starten */
+    const char *self = "/tmp/dchflash";
+    int in = open("/proc/self/exe", O_RDONLY), out = open(self, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    char buf[8192]; ssize_t n; int ok = in >= 0 && out >= 0;
+    while (ok && (n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, n) != n) ok = 0;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    if (ok) execl(self, "dchflash", "--flash", P_FWTMP, (char *)NULL);
+    logm("Firmware-Update: Start aus /tmp nicht moeglich, flashe direkt");
+    exit(flash_main(P_FWTMP));
 }
 
 /* ------------------------------------------------------------------ HTTP */
@@ -466,12 +687,17 @@ static void sb(sbuf *s, const char *fmt, ...) {
     va_end(ap);
     if (n > 0) s->o = s->o + n >= s->sz ? s->sz - 1 : s->o + n;
 }
-static void sb_esc(sbuf *s, const char *t) {
-    for (; *t; t++) switch (*t) {
-        case '<': sb(s, "&lt;"); break; case '>': sb(s, "&gt;"); break;
-        case '&': sb(s, "&amp;"); break; case '"': sb(s, "&quot;"); break;
-        default: sb(s, "%c", *t);
+/* JSON-String inklusive Anfuehrungszeichen; Steuerzeichen werden maskiert */
+static void sb_json(sbuf *s, const char *t) {
+    sb(s, "\"");
+    for (; t && *t; t++) {
+        unsigned char c = (unsigned char)*t;
+        if (c == '"' || c == '\\') sb(s, "\\%c", c);
+        else if (c == '\n') sb(s, "\\n");
+        else if (c < 0x20) sb(s, "\\u%04x", c);
+        else sb(s, "%c", c);
     }
+    sb(s, "\"");
 }
 
 static void http_send(int fd, const char *status, const char *ctype, const char *extra, const char *body) {
@@ -481,191 +707,220 @@ static void http_send(int fd, const char *status, const char *ctype, const char 
     send(fd, h, n, MSG_NOSIGNAL);
     for (size_t o = 0; o < bl;) { ssize_t w = send(fd, body + o, bl - o, MSG_NOSIGNAL); if (w <= 0) break; o += w; }
 }
-
-static const char *CSS =
-    "<meta name=viewport content='width=device-width,initial-scale=1'><style>"
-    ":root{--bg:#f6f7f9;--fg:#1d2330;--card:#fff;--line:#d8dce3;--acc:#2f6fdb;--mut:#667085}"
-    "@media(prefers-color-scheme:dark){:root{--bg:#14171c;--fg:#e6e8ec;--card:#1d2128;--line:#343a44;--acc:#6b9bff;--mut:#9aa3b2}}"
-    "body{font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:16px}"
-    "main{max-width:560px;margin:auto}h1{font-size:20px}h2{font-size:15px;margin:0 0 8px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}"
-    "section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin:12px 0}"
-    "label{display:block;margin:8px 0 2px;font-size:13px;color:var(--mut)}"
-    "input[type=text],input[type=password],input[type=number]{width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}"
-    ".chk{display:flex;gap:8px;align-items:center;margin-top:10px}.chk label{margin:0;color:var(--fg)}"
-    "button{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:9px 16px;font:inherit;cursor:pointer;margin-top:12px}"
-    "button.sec{background:transparent;color:var(--acc);border:1px solid var(--acc)}"
-    "table{width:100%;border-collapse:collapse;font-size:14px}td{padding:3px 0;vertical-align:top}td:first-child{color:var(--mut);width:45%}"
-    ".hint{font-size:12px;color:var(--mut);margin-top:4px}.ok{color:#1a9b52}.bad{color:#d14343}</style>";
-
-static void page_wrap(sbuf *s, const char *title) {
-    sb(s, "<!doctype html><html lang=de><head><meta charset=utf-8><title>%s</title>%s</head><body><main><h1>%s</h1>", title, CSS, title);
+static void json_send(int fd, const char *body) { http_send(fd, "200 OK", "application/json; charset=utf-8", NULL, body); }
+static void json_ok(int fd) { json_send(fd, "{\"ok\":true}\n"); }
+static void json_err(int fd, const char *msg) {
+    char b[512]; sbuf s = { b, 0, sizeof b };
+    sb(&s, "{\"ok\":false,\"error\":"); sb_json(&s, msg); sb(&s, "}\n");
+    json_send(fd, b);
 }
 
-static void page_password(int fd, const char *msg) {
-    char buf[8192]; sbuf s = { buf, 0, sizeof buf };
-    page_wrap(&s, "DCH-S150 &ndash; Passwort festlegen");
-    if (msg) sb(&s, "<p class=bad>%s</p>", msg);
-    sb(&s, "<section><p>Bitte zuerst ein eigenes Passwort f&uuml;r die Weboberfl&auml;che festlegen (Benutzer bleibt <b>admin</b>, mindestens 6 Zeichen).</p>"
-           "<form method=post action=/password><label>Neues Passwort</label><input type=password name=pw1 autocomplete=new-password>"
-           "<label>Wiederholen</label><input type=password name=pw2 autocomplete=new-password><button>Speichern</button></form></section></main></body></html>");
-    http_send(fd, "200 OK", "text/html; charset=utf-8", NULL, buf);
+/* Weboberflaeche (src/ui.html, beim Bauen als C-Array eingebettet) */
+#include "ui_html.h"
+
+static void api_config(int fd) {
+    static char b[8192]; sbuf s = { b, 0, sizeof b };
+    sb(&s, "{\"ok\":true,\"mode\":"); sb_json(&s, mode);
+    sb(&s, ",\"wifi_ssid\":"); sb_json(&s, cfg.wifi_ssid);
+    sb(&s, ",\"has_wifi_psk\":%s", cfg.wifi_psk[0] ? "true" : "false");
+    sb(&s, ",\"mqtt_host\":"); sb_json(&s, cfg.mqtt_host);
+    sb(&s, ",\"mqtt_port\":%d,\"mqtt_user\":", cfg.mqtt_port); sb_json(&s, cfg.mqtt_user);
+    sb(&s, ",\"has_mqtt_pass\":%s,\"mqtt_topic\":", cfg.mqtt_pass[0] ? "true" : "false"); sb_json(&s, cfg.mqtt_topic);
+    sb(&s, ",\"off_delay\":%d,\"pir_sens\":%d,\"ntp_server\":", cfg.off_delay, cfg.pir_sens); sb_json(&s, cfg.ntp_server);
+    sb(&s, ",\"hostname\":"); sb_json(&s, cfg.hostname);
+    sb(&s, ",\"api_public\":%s,\"telnet\":%s,\"led_off\":%s,\"led_motion\":%s", cfg.api_public ? "true" : "false",
+       cfg.telnet ? "true" : "false", cfg.led_off ? "true" : "false", cfg.led_motion ? "true" : "false");
+    char lb[3072] = ""; FILE *fl = fopen(P_FAILLOG, "r");
+    if (fl) { size_t n = fread(lb, 1, sizeof lb - 1, fl); lb[n] = 0; fclose(fl); }
+    sb(&s, ",\"wifi_fail_log\":"); if (lb[0]) sb_json(&s, lb); else sb(&s, "null");
+    sb(&s, "}\n");
+    json_send(fd, b);
 }
 
-static void field(sbuf *s, const char *label, const char *type, const char *name, const char *val, const char *hint) {
-    sb(s, "<label>%s</label><input type=%s name=%s value=\"", label, type, name);
-    sb_esc(s, val);
-    sb(s, "\">");
-    if (hint) sb(s, "<div class=hint>%s</div>", hint);
+/* Feld nur uebernehmen, wenn es im Formular vorkommt (Teil-Updates per REST moeglich) */
+static int fset(const char *body, const char *name, char *dst, size_t sz) {
+    char v[256];
+    if (!form_get(body, name, v, sizeof v)) return 0;
+    snprintf(dst, sz, "%s", v); return 1;
 }
-
-static void page_main(int fd, const char *msg) {
-    char buf[16384]; sbuf s = { buf, 0, sizeof buf };
-    char ip[32], ts[32] = "-", now_s[32] = "nicht synchronisiert", n[16];
-    get_ip(ip, sizeof ip);
-    time_t lw = last_motion_wall(); if (lw) iso_time(lw, ts, sizeof ts);
-    if (time_valid) iso_time(time(NULL), now_s, sizeof now_s);
-    int rssi = 0, hr = !get_rssi(&rssi);
-    page_wrap(&s, "DCH-S150");
-    if (msg) sb(&s, "<p class=ok>%s</p>", msg);
-    sb(&s, "<section><h2>Status</h2><table>"
-           "<tr><td>Bewegung</td><td>%s</td></tr><tr><td>Letzte Bewegung (UTC)</td><td>%s</td></tr>"
-           "<tr><td>MQTT</td><td class=%s>%s</td></tr><tr><td>Modus</td><td>%s</td></tr>"
-           "<tr><td>IP-Adresse</td><td>%s</td></tr>",
-       motion ? "<b>ja</b>" : "nein", ts, mqtt_fd >= 0 ? "ok" : "bad",
-       mqtt_fd >= 0 ? "verbunden" : (cfg.mqtt_host[0] ? "nicht verbunden" : "nicht konfiguriert"),
-       strcmp(mode, "setup") ? "WLAN-Client" : "Setup-WLAN", ip[0] ? ip : "-");
-    if (hr) sb(&s, "<tr><td>Signal</td><td>%d dBm</td></tr>", rssi);
-    sb(&s, "<tr><td>Uhrzeit (UTC)</td><td>%s</td></tr><tr><td>Laufzeit</td><td>%ld min</td></tr><tr><td>Version</td><td>%s</td></tr></table></section>",
-       now_s, uptime_s() / 60, VERSION);
-
-    sb(&s, "<form method=post action=/save><section><h2>WLAN</h2>");
-    field(&s, "SSID (nur 2,4 GHz)", "text", "wifi_ssid", cfg.wifi_ssid, NULL);
-    field(&s, "Passwort", "password", "wifi_psk", "", cfg.wifi_psk[0] ? "Leer lassen = unver&auml;ndert. &Auml;nderungen am WLAN starten das Ger&auml;t neu." : "&Auml;nderungen am WLAN starten das Ger&auml;t neu.");
-    sb(&s, "</section><section><h2>MQTT</h2>");
-    field(&s, "Broker (IP oder Hostname)", "text", "mqtt_host", cfg.mqtt_host, NULL);
-    snprintf(n, sizeof n, "%d", cfg.mqtt_port); field(&s, "Port", "number", "mqtt_port", n, NULL);
-    field(&s, "Benutzer (optional)", "text", "mqtt_user", cfg.mqtt_user, NULL);
-    field(&s, "Passwort (optional)", "password", "mqtt_pass", "", cfg.mqtt_pass[0] ? "Leer lassen = unver&auml;ndert." : NULL);
-    sb(&s, "<div class=chk><input type=checkbox name=mqtt_pass_clear id=mpc value=1><label for=mpc>MQTT-Passwort l&ouml;schen</label></div>");
-    field(&s, "Basis-Topic", "text", "mqtt_topic", cfg.mqtt_topic, "Publiziert: &lt;topic&gt;/motion (ON/OFF), /state (JSON), /status (online/offline). Alle retained.");
-    snprintf(n, sizeof n, "%d", cfg.off_delay); field(&s, "Ruhezeit bis OFF (Sekunden)", "number", "off_delay", n, NULL);
-    sb(&s, "</section><section><h2>Sensor &amp; System</h2>");
-    snprintf(n, sizeof n, "%d", cfg.pir_sens); field(&s, "PIR-Empfindlichkeit (0 = Werkseinstellung belassen)", "number", "pir_sens", n, "Experimentell: Werkswert ist 50.");
-    field(&s, "NTP-Server", "text", "ntp_server", cfg.ntp_server, NULL);
-    sb(&s, "<div class=chk><input type=checkbox name=api_public id=ap value=1%s><label for=ap>REST-Status ohne Passwort abrufbar</label></div>", cfg.api_public ? " checked" : "");
-    sb(&s, "<div class=chk><input type=checkbox name=telnet id=tn value=1%s><label for=tn>Telnet aktivieren (ohne Passwort! nur zur Fehlersuche, Neustart n&ouml;tig)</label></div>", cfg.telnet ? " checked" : "");
-    sb(&s, "<button>Speichern</button></section></form>");
-    sb(&s, "<section><h2>Passwort der Weboberfl&auml;che</h2><form method=post action=/password>"
-           "<label>Neues Passwort</label><input type=password name=pw1 autocomplete=new-password>"
-           "<label>Wiederholen</label><input type=password name=pw2 autocomplete=new-password><button class=sec>Passwort &auml;ndern</button></form></section>");
-    sb(&s, "<section><h2>REST</h2><div class=hint>GET /api/status (JSON) &middot; GET /api/motion (ON/OFF)</div>"
-           "<form method=post action=/reboot><button class=sec>Neu starten</button></form></section></main></body></html>");
-    http_send(fd, "200 OK", "text/html; charset=utf-8", NULL, buf);
-}
-
-static void page_msg(int fd, const char *title, const char *msg, int refresh) {
-    char buf[4096]; sbuf s = { buf, 0, sizeof buf };
-    page_wrap(&s, title);
-    sb(&s, "<section><p>%s</p></section></main></body></html>", msg);
-    char hdr[64]; snprintf(hdr, sizeof hdr, "Refresh: %d; url=/\r\n", refresh);
-    http_send(fd, "200 OK", "text/html; charset=utf-8", refresh ? hdr : NULL, buf);
+static void fbool(const char *body, const char *name, int *dst) {
+    char v[8];
+    if (form_get(body, name, v, sizeof v)) *dst = v[0] && strcmp(v, "0") && strcmp(v, "false");
 }
 
 static void handle_save(int fd, const char *body) {
     cfg_t old = cfg; char v[256];
-    form_get(body, "wifi_ssid", cfg.wifi_ssid, sizeof cfg.wifi_ssid);
+    fset(body, "wifi_ssid", cfg.wifi_ssid, sizeof cfg.wifi_ssid);
     if (form_get(body, "wifi_psk", v, sizeof v) && v[0]) snprintf(cfg.wifi_psk, sizeof cfg.wifi_psk, "%s", v);
     if (!cfg.wifi_ssid[0]) cfg.wifi_psk[0] = 0;
     size_t pl = strlen(cfg.wifi_psk);
-    if (pl && (pl < 8 || pl > 64)) { cfg = old; page_main(fd, NULL); return; }
-    form_get(body, "mqtt_host", cfg.mqtt_host, sizeof cfg.mqtt_host);
+    if (pl && (pl < 8 || pl > 64)) { cfg = old; json_err(fd, "Das WLAN-Passwort muss 8 bis 63 Zeichen lang sein."); return; }
+    fset(body, "mqtt_host", cfg.mqtt_host, sizeof cfg.mqtt_host);
     if (form_get(body, "mqtt_port", v, sizeof v)) { int p = atoi(v); cfg.mqtt_port = p > 0 && p < 65536 ? p : 1883; }
-    form_get(body, "mqtt_user", cfg.mqtt_user, sizeof cfg.mqtt_user);
+    fset(body, "mqtt_user", cfg.mqtt_user, sizeof cfg.mqtt_user);
     if (form_get(body, "mqtt_pass", v, sizeof v) && v[0]) snprintf(cfg.mqtt_pass, sizeof cfg.mqtt_pass, "%s", v);
-    if (form_get(body, "mqtt_pass_clear", v, sizeof v)) cfg.mqtt_pass[0] = 0;
-    form_get(body, "mqtt_topic", cfg.mqtt_topic, sizeof cfg.mqtt_topic);
+    if (form_get(body, "mqtt_pass_clear", v, sizeof v) && strcmp(v, "0")) cfg.mqtt_pass[0] = 0;
+    fset(body, "mqtt_topic", cfg.mqtt_topic, sizeof cfg.mqtt_topic);
     while (strlen(cfg.mqtt_topic) && cfg.mqtt_topic[strlen(cfg.mqtt_topic) - 1] == '/') cfg.mqtt_topic[strlen(cfg.mqtt_topic) - 1] = 0;
     if (!cfg.mqtt_topic[0]) snprintf(cfg.mqtt_topic, sizeof cfg.mqtt_topic, "dch-s150/%s", mac4);
     if (form_get(body, "off_delay", v, sizeof v)) { int d = atoi(v); cfg.off_delay = d < 1 ? 1 : d > 86400 ? 86400 : d; }
-    if (form_get(body, "pir_sens", v, sizeof v)) { int d = atoi(v); cfg.pir_sens = d < 0 ? 0 : d > 100 ? 100 : d; }
-    form_get(body, "ntp_server", cfg.ntp_server, sizeof cfg.ntp_server);
-    cfg.api_public = form_get(body, "api_public", v, sizeof v);
-    cfg.telnet = form_get(body, "telnet", v, sizeof v);
+    if (form_get(body, "pir_sens", v, sizeof v)) { int d = atoi(v); cfg.pir_sens = d < 1 ? 50 : d > 100 ? 100 : d; }
+    fset(body, "ntp_server", cfg.ntp_server, sizeof cfg.ntp_server);
+    if (form_get(body, "hostname", v, sizeof v)) {
+        size_t j = 0;
+        for (size_t i = 0; v[i] && j + 1 < sizeof cfg.hostname && j < 32; i++) {
+            char c = tolower((unsigned char)v[i]);
+            if (isalnum((unsigned char)c) || (c == '-' && j)) cfg.hostname[j++] = c;
+        }
+        while (j && cfg.hostname[j - 1] == '-') j--;
+        cfg.hostname[j] = 0;
+        if (!j) { snprintf(cfg.hostname, sizeof cfg.hostname, "dch-s150-%s", mac4); for (char *p = cfg.hostname; *p; p++) *p = tolower((unsigned char)*p); }
+    }
+    fbool(body, "api_public", &cfg.api_public);
+    fbool(body, "telnet", &cfg.telnet);
+    fbool(body, "led_off", &cfg.led_off);
+    fbool(body, "led_motion", &cfg.led_motion);
 
-    if (cfg_save(&cfg)) { page_msg(fd, "Fehler", "Konfiguration konnte nicht gespeichert werden.", 0); return; }
+    if (cfg_save(&cfg)) { cfg = old; json_err(fd, "Die Einstellungen konnten nicht gespeichert werden."); return; }
     int wifi_changed = strcmp(old.wifi_ssid, cfg.wifi_ssid) || strcmp(old.wifi_psk, cfg.wifi_psk);
     if (wifi_changed) write_staconf(&cfg);
-    if (wifi_changed || old.telnet != cfg.telnet) {
-        page_msg(fd, "Gespeichert", "Einstellungen gespeichert. Das Ger&auml;t startet neu und verbindet sich mit dem WLAN. "
-                 "Die Seite ist danach unter der neuen IP-Adresse erreichbar (siehe Router).", 0);
-        reboot_at = mono() + 2; return;
+    int reboot = wifi_changed || old.telnet != cfg.telnet || strcmp(old.hostname, cfg.hostname);
+    if (!reboot) {
+        if (strcmp(old.mqtt_host, cfg.mqtt_host) || old.mqtt_port != cfg.mqtt_port || strcmp(old.mqtt_user, cfg.mqtt_user) ||
+            strcmp(old.mqtt_pass, cfg.mqtt_pass) || strcmp(old.mqtt_topic, cfg.mqtt_topic)) {
+            if (mqtt_fd >= 0) { mqtt_publish("status", "offline", 1); close(mqtt_fd); mqtt_fd = -1; }
+            mqtt_backoff = 5; mqtt_next_try = 0;
+        }
+        if (old.pir_sens != cfg.pir_sens) apply_pir_sens();
+        if (strcmp(old.ntp_server, cfg.ntp_server)) next_ntp = 0;
+    } else reboot_at = mono() + 2;
+    char r[128];
+    snprintf(r, sizeof r, "{\"ok\":true,\"reboot\":%s,\"wifi_changed\":%s}\n", reboot ? "true" : "false", wifi_changed ? "true" : "false");
+    json_send(fd, r);
+}
+
+static void handle_upload(int fd, const char *first, size_t have, size_t cl) {
+    if (cl < FW_HDR || cl > FW_UPLOAD_MAX) { http_send(fd, "400 Bad Request", "application/json", NULL, "{\"ok\":false,\"error\":\"Dateigroesse ungueltig\"}\n"); return; }
+    free(fw_buf); fw_buf = NULL; fw_len = 0;
+    unsigned char *b = malloc(cl);
+    if (!b) { http_send(fd, "500 Internal Server Error", "application/json", NULL, "{\"ok\":false,\"error\":\"zu wenig Speicher\"}\n"); return; }
+    if (have > cl) have = cl;
+    memcpy(b, first, have);
+    struct timeval to = { 10, 0 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
+    while (have < cl) {
+        ssize_t n = recv(fd, b + have, cl - have, 0);
+        if (n <= 0) { free(b); logm("Upload abgebrochen"); return; }
+        have += n;
     }
-    if (strcmp(old.mqtt_host, cfg.mqtt_host) || old.mqtt_port != cfg.mqtt_port || strcmp(old.mqtt_user, cfg.mqtt_user) ||
-        strcmp(old.mqtt_pass, cfg.mqtt_pass) || strcmp(old.mqtt_topic, cfg.mqtt_topic)) {
-        if (mqtt_fd >= 0) { mqtt_publish("status", "offline", 1); close(mqtt_fd); mqtt_fd = -1; }
-        mqtt_backoff = 5; mqtt_next_try = 0;
+    char ver[20], resp[256];
+    const char *err = fw_check(b, cl, ver, sizeof ver);
+    if (err) {
+        free(b);
+        snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"%s\"}\n", err);
+        http_send(fd, "200 OK", "application/json", NULL, resp);
+        logm("Firmware-Upload abgelehnt: %s", err);
+        return;
     }
-    if (old.pir_sens != cfg.pir_sens) apply_pir_sens();
-    if (strcmp(old.ntp_server, cfg.ntp_server)) next_ntp = 0;
-    page_msg(fd, "Gespeichert", "Einstellungen gespeichert.", 2);
+    fw_buf = b; fw_len = cl; snprintf(fw_ver, sizeof fw_ver, "%s", ver);
+    fw_modver(b, cl, fw_modv, sizeof fw_modv);
+    sbuf s = { resp, 0, sizeof resp };
+    sb(&s, "{\"ok\":true,\"version\":"); sb_json(&s, ver);
+    sb(&s, ",\"mod_version\":"); if (fw_modv[0]) sb_json(&s, fw_modv); else sb(&s, "null");
+    /* bekannte Original-Images von D-Link (Pruefsumme im Header): 1.23B01, 1.22B06 */
+    unsigned long ck = be32(b + 4);
+    sb(&s, ",\"kind\":\"%s\"", fw_modv[0] ? "mod" : (ck == 0x20c5b1beUL || ck == 0x206fb2d7UL) ? "dlink" : "unknown");
+    sb(&s, ",\"size\":%zu}\n", cl);
+    http_send(fd, "200 OK", "application/json", NULL, resp);
+    logm("Firmware-Upload ok: %s %s, %zu Bytes", fw_modv[0] ? "Mod" : "D-Link", fw_modv[0] ? fw_modv : ver, cl);
 }
 
 static void handle_http(int fd) {
     struct timeval to = { 3, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &to, sizeof to);
-    char req[12288]; size_t len = 0; char *hend = NULL;
+    static char req[12288]; size_t len = 0; char *hend = NULL;
     while (len < sizeof req - 1) {
         ssize_t n = recv(fd, req + len, sizeof req - 1 - len, 0);
         if (n <= 0) break;
         len += n; req[len] = 0;
-        if ((hend = strstr(req, "\r\n\r\n"))) {
-            char *cl = strcasestr(req, "\r\nContent-Length:");
-            size_t want = cl && cl < hend ? (size_t)atol(cl + 17) : 0;
-            if (want > 4096) want = 4096;
-            if (len - (hend + 4 - req) >= want) break;
-        }
+        if ((hend = strstr(req, "\r\n\r\n"))) break;
     }
     if (!hend) return;
-    *hend = 0; char *body = hend + 4;
+    size_t hlen = hend + 4 - req, have = len - hlen;
+    char *cl_h = strcasestr(req, "\r\nContent-Length:");
+    size_t cl = cl_h && cl_h < hend ? (size_t)atol(cl_h + 17) : 0;
     char method[8] = "", path[128] = "";
     sscanf(req, "%7s %127s", method, path);
     char *q = strchr(path, '?'); if (q) *q = 0;
+    int post = !strcmp(method, "POST");
 
-    /* Authentifizierung */
+    /* Abmelden: 401 ohne WWW-Authenticate, damit der Browser seine gespeicherten Zugangsdaten verwirft */
+    if (!strcmp(path, "/api/logout")) { http_send(fd, "401 Unauthorized", "application/json", NULL, "{\"ok\":true}\n"); return; }
+
+    /* Authentifizierung (HTTP Basic, Benutzer admin) */
     int authed = 0;
     char *ah = strcasestr(req, "\r\nAuthorization: Basic ");
-    if (ah) {
+    if (ah && ah < hend) {
         char tok[256], dec[256]; sscanf(ah + 23, "%255s", tok); b64dec(tok, dec, sizeof dec);
         char want[128]; snprintf(want, sizeof want, "admin:%s", cfg.ui_pass);
         authed = !strcmp(dec, want);
     }
-    int is_api = !strncmp(path, "/api/", 5);
-    if (!authed && !(is_api && cfg.api_public && cfg.pass_changed)) {
+    int public_api = !strcmp(path, "/api/status") || !strcmp(path, "/api/motion");
+    if (!authed && !(public_api && cfg.api_public && cfg.pass_changed)) {
         http_send(fd, "401 Unauthorized", "text/plain; charset=utf-8", "WWW-Authenticate: Basic realm=\"DCH-S150\"\r\n",
                   "Anmeldung erforderlich (Benutzer admin)\n");
         return;
     }
-    if (authed && !is_api) { int t = open(P_ACTIVE, O_WRONLY | O_CREAT, 0600); if (t >= 0) close(t); }
+    if (authed && !public_api) { int t = open(P_ACTIVE, O_WRONLY | O_CREAT, 0600); if (t >= 0) close(t); }
 
-    if (!strcmp(path, "/api/status")) { char j[1024]; status_json(j, sizeof j, 1); strcat(j, "\n"); http_send(fd, "200 OK", "application/json", "Access-Control-Allow-Origin: *\r\n", j); return; }
+    /* Firmware-Upload: grosser Body, wird gestreamt */
+    if (post && (!strcmp(path, "/api/upload") || !strcmp(path, "/upload"))) {
+        if (!cfg.pass_changed) { json_err(fd, "Bitte zuerst ein Passwort festlegen."); return; }
+        handle_upload(fd, hend + 4, have, cl); return;
+    }
+
+    /* kleine Formulare: Rest des Bodys lesen (max. 4 KiB) */
+    size_t want = cl > 4096 ? 4096 : cl;
+    while (have < want && len < sizeof req - 1) {
+        ssize_t n = recv(fd, req + len, sizeof req - 1 - len, 0);
+        if (n <= 0) break;
+        len += n; have += n;
+    }
+    req[len] = 0;
+    *hend = 0; char *body = hend + 4;
+
+    if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
+        http_send(fd, "200 OK", "text/html; charset=utf-8", NULL, (const char *)APP_HTML); return;
+    }
+    if (!strcmp(path, "/api/status")) {
+        char j[1024]; status_json(j, sizeof j, 1);
+        size_t l = strlen(j); snprintf(j + l - 1, sizeof j - l + 1, ",\"pass_changed\":%s}\n", cfg.pass_changed ? "true" : "false");
+        http_send(fd, "200 OK", "application/json", "Access-Control-Allow-Origin: *\r\n", j); return;
+    }
     if (!strcmp(path, "/api/motion")) { http_send(fd, "200 OK", "text/plain", "Access-Control-Allow-Origin: *\r\n", motion ? "ON\n" : "OFF\n"); return; }
 
-    if (!strcmp(method, "POST") && !strcmp(path, "/password")) {
+    if (post && !strcmp(path, "/api/password")) {
         char a[100], b[100]; form_get(body, "pw1", a, sizeof a); form_get(body, "pw2", b, sizeof b);
-        const char *err = strlen(a) < 6 ? "Mindestens 6 Zeichen." : strcmp(a, b) ? "Die Passw&ouml;rter stimmen nicht &uuml;berein." :
-                          strchr(a, ':') ? "Doppelpunkt ist nicht erlaubt." : NULL;
-        if (err) { if (cfg.pass_changed) page_main(fd, NULL); else page_password(fd, err); return; }
-        snprintf(cfg.ui_pass, sizeof cfg.ui_pass, "%s", a); cfg.pass_changed = 1; cfg_save(&cfg);
+        const char *err = strlen(a) < 6 ? "Das Passwort muss mindestens 6 Zeichen lang sein." :
+                          strcmp(a, b) ? "Die Passwoerter stimmen nicht ueberein." :
+                          strchr(a, ':') ? "Ein Doppelpunkt ist im Passwort nicht erlaubt." : NULL;
+        if (err) { json_err(fd, err); return; }
+        snprintf(cfg.ui_pass, sizeof cfg.ui_pass, "%s", a); cfg.pass_changed = 1;
+        if (cfg_save(&cfg)) { json_err(fd, "Das Passwort konnte nicht gespeichert werden."); return; }
         logm("Passwort der Weboberflaeche geaendert");
-        page_msg(fd, "Passwort gespeichert", "Neues Passwort gespeichert. Bitte <a href=/>neu anmelden</a> (Benutzer admin).", 0);
-        return;
+        json_ok(fd); return;
     }
-    if (!cfg.pass_changed) { page_password(fd, NULL); return; }
-    if (!strcmp(method, "POST") && !strcmp(path, "/save")) { handle_save(fd, body); return; }
-    if (!strcmp(method, "POST") && !strcmp(path, "/reboot")) { page_msg(fd, "Neustart", "Das Ger&auml;t startet neu &hellip;", 0); reboot_at = mono() + 2; return; }
-    if (!strcmp(path, "/")) { page_main(fd, NULL); return; }
-    http_send(fd, "404 Not Found", "text/plain", NULL, "Nicht gefunden\n");
+    if (!cfg.pass_changed) {
+        http_send(fd, "403 Forbidden", "application/json", NULL, "{\"ok\":false,\"error\":\"password_required\"}\n"); return;
+    }
+    if (!strcmp(path, "/api/config")) { if (post) handle_save(fd, body); else api_config(fd); return; }
+    if (post && !strcmp(path, "/api/reboot")) { json_ok(fd); reboot_at = mono() + 2; return; }
+    if (post && !strcmp(path, "/api/clearlog")) { unlink(P_FAILLOG); sync(); json_ok(fd); return; }
+    if (post && !strcmp(path, "/api/flash")) {
+        if (!fw_buf) { json_err(fd, "Bitte zuerst eine Firmware-Datei hochladen und pruefen lassen."); return; }
+        json_ok(fd); flash_at = mono() + 1; return;
+    }
+    http_send(fd, "404 Not Found", "application/json", NULL, "{\"ok\":false,\"error\":\"not_found\"}\n");
 }
 
 static void http_bind(void) {
@@ -679,18 +934,24 @@ static void http_bind(void) {
 
 /* ------------------------------------------------------------------ main */
 int main(int argc, char **argv) {
-    (void)argc; (void)argv;
     P_CFG = envor("DCH_CFG", "/dch/mod/config");
     P_STACONF = envor("DCH_STACONF", "/dch/mod/sta.conf");
     P_IRQ = envor("DCH_IRQ", "/proc/interrupts");
     P_MODE = envor("DCH_MODE", "/tmp/dch_mode");
     P_PIRSENS = envor("DCH_PIRSENS", "/proc/pir_sensitivity");
+    P_LED = envor("DCH_LED", "/proc/led_gpio");
     P_ACTIVE = envor("DCH_ACTIVE", "/tmp/ui_active");
+    P_FAILLOG = envor("DCH_FAILLOG", "/dch/mod/wifi_fail.log");
+    P_FAILCOUNT = envor("DCH_FAILCOUNT", "/dch/mod/failcount");
+    P_MTDK = envor("DCH_MTD_KERNEL", "/dev/mtd7");
+    P_MTDR = envor("DCH_MTD_ROOTFS", "/dev/mtd8");
+    P_FWTMP = envor("DCH_FWTMP", "/tmp/fw.bin");
     HTTP_PORT = atoi(envor("DCH_PORT", "80"));
     NOREBOOT = getenv("DCH_NOREBOOT") != NULL;
     use_syslog = getenv("DCH_STDERR") == NULL;
     if (use_syslog) openlog("dchmqttd", LOG_PID, LOG_DAEMON);
     signal(SIGPIPE, SIG_IGN);
+    if (argc >= 3 && !strcmp(argv[1], "--flash")) return flash_main(argv[2]);
 
     FILE *mf = fopen(P_MODE, "r");
     if (mf) { if (fgets(mode, sizeof mode, mf)) mode[strcspn(mode, "\r\n")] = 0; fclose(mf); }
@@ -722,6 +983,9 @@ int main(int argc, char **argv) {
             if (c >= 0) { handle_http(c); shutdown(c, SHUT_WR); close(c); }
         }
         sensor_tick();
+        static double next_led;
+        if (mono() >= next_led) { led_tick(); next_led = mono() + 0.2; }
+        if (flash_at && mono() >= flash_at) start_flash();
         if (reboot_at && mono() >= reboot_at) {
             if (mqtt_fd >= 0) mqtt_publish("status", "offline", 1);
             do_reboot();

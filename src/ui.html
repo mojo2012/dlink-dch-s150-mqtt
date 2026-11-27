@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DCH-S150</title>
+<style>
+:root{--bg:#f4f5f7;--fg:#1d2330;--card:#fff;--line:#d9dde4;--acc:#2f6fdb;--mut:#667085;--ok:#1a9b52;--bad:#d14343;--motion:#e8890c}
+@media(prefers-color-scheme:dark){:root{--bg:#14171c;--fg:#e6e8ec;--card:#1d2128;--line:#343a44;--acc:#6b9bff;--mut:#9aa3b2;--ok:#3fc27a;--bad:#ef6b6b;--motion:#ffa940}}
+*{box-sizing:border-box}
+html{scrollbar-gutter:stable}
+body{font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg);margin:0}
+header{background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+.hbar{padding:0 16px;display:grid;grid-template-columns:1fr auto 1fr;align-items:stretch;gap:8px}
+.brand{font-size:16px;font-weight:700;margin:0;display:flex;align-items:center;white-space:nowrap;justify-self:start}
+nav{display:flex;justify-content:center;min-width:0}
+nav button{background:none;border:0;border-bottom:3px solid transparent;color:var(--mut);font:inherit;padding:14px 10px 11px;cursor:pointer;white-space:nowrap}
+nav button.on{color:var(--acc);border-bottom-color:var(--acc);font-weight:600}
+.hright{display:flex;align-items:center;justify-content:flex-end;gap:10px}
+.host{font-size:12px;color:var(--mut);white-space:nowrap}
+.logout{display:flex;align-items:center;gap:6px;background:none;border:1px solid var(--line);border-radius:6px;color:var(--fg);font:inherit;font-size:13px;padding:5px 9px;cursor:pointer}
+.logout:hover{border-color:var(--acc);color:var(--acc)}
+.logout svg{width:16px;height:16px}
+.flagbtn{padding:6px 7px}.flagbtn svg{width:21px;height:14px;display:block;border-radius:2px;box-shadow:0 0 0 1px var(--line)}
+@media(max-width:700px){.host{display:none}}
+@media(max-width:480px){.hbar{grid-template-columns:auto 1fr auto;padding:0 10px;gap:4px}.brand{font-size:14px}nav button{padding:14px 7px 11px;font-size:14px}.logout span{display:none}}
+main{max-width:640px;margin:auto;padding:8px 16px 40px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin:12px 0}
+h2{font-size:13px;margin:0 0 10px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+label{display:block;margin:10px 0 3px;font-size:13px;color:var(--mut)}
+input[type=text],input[type=password],input[type=number]{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
+.chk{display:flex;gap:8px;align-items:center;margin-top:10px}.chk label{margin:0;color:var(--fg)}
+.hint{font-size:12px;color:var(--mut);margin-top:4px}
+button.b{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:9px 18px;font:inherit;cursor:pointer;margin-top:12px}
+button.b.sec{background:transparent;color:var(--acc);border:1px solid var(--acc)}
+button.b:disabled{opacity:.5;cursor:default}
+table{width:100%;border-collapse:collapse;font-size:14px}td{padding:4px 0;vertical-align:top}td:first-child{color:var(--mut);width:42%}
+.motion{display:flex;align-items:center;gap:12px;font-size:18px;font-weight:600}
+.dot{width:16px;height:16px;border-radius:50%;background:var(--line);transition:background .2s}
+.dot.on{background:var(--motion);box-shadow:0 0 0 6px color-mix(in srgb,var(--motion) 25%,transparent)}
+.ok{color:var(--ok)}.bad{color:var(--bad)}
+code,pre{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
+pre{white-space:pre-wrap;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px;overflow-x:auto;margin:8px 0 0}
+.ep{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--line)}.ep:first-of-type{border-top:0}
+.hide{display:none!important}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:8px;font-size:14px;opacity:0;transition:opacity .25s;pointer-events:none;max-width:90%}
+#toast.show{opacity:1}#toast.err{background:var(--bad);color:#fff}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:20;padding:16px}
+#modal .box{background:var(--card);border-radius:12px;padding:22px;max-width:380px;width:100%;text-align:center}
+.spin{width:38px;height:38px;border:4px solid var(--line);border-top-color:var(--acc);border-radius:50%;margin:0 auto 14px;animation:r 1s linear infinite}
+@keyframes r{to{transform:rotate(360deg)}}
+.bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin:14px 0 6px}
+.bar i{display:block;height:100%;width:35%;background:var(--acc);border-radius:3px;animation:s 1.4s ease-in-out infinite}
+@keyframes s{0%{margin-left:-35%}100%{margin-left:100%}}
+</style>
+</head>
+<body>
+<header>
+  <div class="hbar">
+    <h1 class="brand">DCH-S150</h1>
+    <nav id="tabs">
+      <button data-t="status" class="on" data-i18n="tab_status">Status</button>
+      <button data-t="settings" data-i18n="tab_settings">Einstellungen</button>
+      <button data-t="admin" data-i18n="tab_admin">Admin</button>
+    </nav>
+    <div class="hright">
+      <span class="host" id="hdr"></span>
+      <button class="logout flagbtn" id="b-lang" type="button">
+        <svg id="flag-en" viewBox="0 0 60 30"><clipPath id="uk-s"><path d="M0,0 v30 h60 v-30 z"/></clipPath><clipPath id="uk-t"><path d="M30,15 h30 v15 z v15 h-30 z h-30 v-15 z v-15 h30 z"/></clipPath><g clip-path="url(#uk-s)"><path d="M0,0 v30 h60 v-30 z" fill="#012169"/><path d="M0,0 L60,30 M60,0 L0,30" stroke="#fff" stroke-width="6"/><path d="M0,0 L60,30 M60,0 L0,30" clip-path="url(#uk-t)" stroke="#C8102E" stroke-width="4"/><path d="M30,0 v30 M0,15 h60" stroke="#fff" stroke-width="10"/><path d="M30,0 v30 M0,15 h60" stroke="#C8102E" stroke-width="6"/></g></svg>
+        <svg id="flag-de" class="hide" viewBox="0 0 5 3"><rect width="5" height="3" fill="#000"/><rect y="1" width="5" height="1" fill="#DD0000"/><rect y="2" width="5" height="1" fill="#FFCE00"/></svg>
+      </button>
+      <button class="logout" id="b-logout" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        <span data-i18n="logout">Abmelden</span>
+      </button>
+    </div>
+  </div>
+</header>
+<main>
+  <!-- Erst-Einrichtung: Passwort festlegen -->
+  <div id="t-setpw" class="hide">
+    <section><h2 data-i18n="setpw_title">Passwort festlegen</h2>
+      <p data-i18n-html="setpw_text">Bitte zuerst ein eigenes Passwort für die Weboberfläche festlegen. Der Benutzer bleibt <b>admin</b>.</p>
+      <form id="f-setpw"><label data-i18n="pw_new">Neues Passwort (mind. 6 Zeichen)</label><input type="password" name="pw1" autocomplete="new-password">
+      <label data-i18n="pw_repeat">Wiederholen</label><input type="password" name="pw2" autocomplete="new-password">
+      <button class="b" data-i18n="save">Speichern</button></form>
+    </section>
+  </div>
+
+  <div id="t-out" class="hide">
+    <section style="text-align:center"><h2 data-i18n="out_title">Abgemeldet</h2>
+      <p data-i18n="out_text">Du wurdest von der Weboberfläche abgemeldet.</p>
+      <button class="b" type="button" onclick="location.href='/'" data-i18n="out_login">Erneut anmelden</button>
+    </section>
+  </div>
+
+  <div id="t-status">
+    <section>
+      <div class="motion"><span class="dot" id="s-dot"></span><span id="s-motion">-</span></div>
+      <table style="margin-top:12px">
+        <tr><td data-i18n="st_last">Letzte Bewegung</td><td id="s-last">-</td></tr>
+        <tr><td>MQTT</td><td id="s-mqtt">-</td></tr>
+        <tr><td data-i18n="st_mode">Modus</td><td id="s-mode">-</td></tr>
+        <tr><td data-i18n="st_ip">IP-Adresse</td><td id="s-ip">-</td></tr>
+        <tr><td data-i18n="st_signal">Signal</td><td id="s-rssi">-</td></tr>
+        <tr><td data-i18n="st_time">Uhrzeit (UTC)</td><td id="s-time">-</td></tr>
+        <tr><td data-i18n="st_uptime">Laufzeit</td><td id="s-up">-</td></tr>
+        <tr><td>Hostname</td><td id="s-host">-</td></tr>
+        <tr><td>Version</td><td id="s-ver">-</td></tr>
+      </table>
+    </section>
+    <section id="s-failbox" class="hide"><h2 data-i18n="fail_title">Letzter WLAN-Fehler</h2>
+      <div class="hint" data-i18n="fail_hint">Häufige Ursachen: falsches Passwort, 5-GHz-Netz, SSID-Schreibweise, zu schwaches Signal.</div>
+      <pre id="s-fail"></pre><button class="b sec" id="b-clearlog" data-i18n="fail_clear">Protokoll löschen</button>
+    </section>
+    <section><h2 data-i18n="rest_title">REST-Schnittstelle</h2>
+      <div class="ep"><code>GET /api/status</code><span class="hint" data-i18n="rest_status">JSON mit allen Statuswerten</span></div>
+      <div class="ep"><code>GET /api/motion</code><span class="hint">ON / OFF</span></div>
+      <div class="hint" id="s-apiauth" style="margin-top:8px"></div>
+      <pre id="s-curl"></pre>
+    </section>
+  </div>
+
+  <div id="t-settings" class="hide">
+    <form id="f-cfg">
+      <section><h2 data-i18n="wifi">WLAN</h2>
+        <label data-i18n="wifi_ssid">SSID (nur 2,4 GHz)</label><input type="text" name="wifi_ssid">
+        <label data-i18n="password">Passwort</label><input type="password" name="wifi_psk" autocomplete="new-password">
+        <div class="hint" data-i18n="wifi_hint">Änderungen am WLAN starten das Gerät neu.</div>
+      </section>
+      <section><h2>MQTT</h2>
+        <label data-i18n="mqtt_host">Broker (IP oder Hostname)</label><input type="text" name="mqtt_host">
+        <label>Port</label><input type="number" name="mqtt_port" min="1" max="65535">
+        <label data-i18n="mqtt_user">Benutzer (optional)</label><input type="text" name="mqtt_user" autocomplete="off">
+        <label data-i18n="mqtt_pass">Passwort (optional)</label><input type="password" name="mqtt_pass" autocomplete="new-password">
+        <div class="chk"><input type="checkbox" name="mqtt_pass_clear" id="mpc" value="1"><label for="mpc" data-i18n="mqtt_clear">Gespeichertes MQTT-Passwort löschen</label></div>
+        <label data-i18n="mqtt_topic">Basis-Topic</label><input type="text" name="mqtt_topic">
+        <div class="hint" data-i18n-html="mqtt_hint">Publiziert: &lt;topic&gt;/motion (ON/OFF), /state (JSON), /status (online/offline). Alle retained.</div>
+      </section>
+      <section><h2 data-i18n="sys_title">Sensor &amp; System</h2>
+        <label data-i18n="off_delay">Ruhezeit bis OFF (Sekunden)</label><input type="number" name="off_delay" min="1">
+        <label data-i18n="pir_sens">PIR-Empfindlichkeit (1–100, Standard 50)</label><input type="number" name="pir_sens" min="1" max="100" value="50" placeholder="50">
+        <label data-i18n="ntp">NTP-Server</label><input type="text" name="ntp_server">
+        <label>Hostname</label><input type="text" name="hostname">
+        <div class="hint" data-i18n="host_hint">Name im Router (DHCP). Änderung startet das Gerät neu.</div>
+        <div class="chk"><input type="checkbox" name="api_public" id="ap" value="1"><label for="ap" data-i18n="api_public">REST-Status ohne Passwort abrufbar</label></div>
+        <div class="chk"><input type="checkbox" name="led_off" id="lo" value="1"><label for="lo" data-i18n="led_off">LED im Normalbetrieb ausschalten (sonst grün)</label></div>
+        <div class="chk"><input type="checkbox" name="led_motion" id="lm" value="1"><label for="lm" data-i18n="led_motion">LED bei Bewegung kurz orange aufleuchten lassen</label></div>
+        <div class="chk"><input type="checkbox" name="telnet" id="tn" value="1"><label for="tn" data-i18n="telnet">Telnet aktivieren (ohne Passwort, nur zur Fehlersuche)</label></div>
+      </section>
+      <button class="b" id="b-save" data-i18n="save">Speichern</button>
+    </form>
+  </div>
+
+  <div id="t-admin" class="hide">
+    <section><h2 data-i18n="pw_title">Passwort der Weboberfläche</h2>
+      <form id="f-pw"><label data-i18n="pw_new">Neues Passwort (mind. 6 Zeichen)</label><input type="password" name="pw1" autocomplete="new-password">
+      <label data-i18n="pw_repeat">Wiederholen</label><input type="password" name="pw2" autocomplete="new-password">
+      <button class="b sec" data-i18n="pw_change">Passwort ändern</button></form>
+    </section>
+    <section><h2>Firmware-Update</h2>
+      <div class="hint" data-i18n="fw_hint">DCH-S150-Image (.bin) wählen: eine neue Mod-Version oder die Original-Firmware von D-Link. Das Image wird vor dem Schreiben vollständig geprüft.</div>
+      <input type="file" id="fw" accept=".bin" style="margin-top:12px;max-width:100%">
+      <div><button class="b sec" id="b-upload" type="button" data-i18n="fw_upload">Hochladen und prüfen</button></div>
+      <div class="hint" id="fwmsg"></div>
+      <button class="b hide" id="b-flash" type="button" data-i18n="fw_flash">Jetzt flashen</button>
+    </section>
+    <section><h2 data-i18n="dev_title">Gerät</h2>
+      <button class="b sec" id="b-reboot" type="button" data-i18n="reboot">Neu starten</button>
+    </section>
+  </div>
+</main>
+
+<div id="modal" class="hide"><div class="box">
+  <div class="spin"></div>
+  <b id="m-title"></b>
+  <div class="bar"><i></i></div>
+  <div class="hint" id="m-text"></div>
+  <div class="hint" id="m-time"></div>
+</div></div>
+<div id="toast"></div>
+
+<script>
+var $ = function (s) { return document.querySelector(s); };
+var st = {}, cfg = {}, busy = false, timer = null, fw = null;
+
+/* ---------- Sprachen ---------- */
+var L = {
+  de: {
+    tab_status: 'Status', tab_settings: 'Einstellungen', tab_admin: 'Admin', logout: 'Abmelden', lang_switch: 'Switch to English',
+    setpw_title: 'Passwort festlegen', setpw_text: 'Bitte zuerst ein eigenes Passwort für die Weboberfläche festlegen. Der Benutzer bleibt <b>admin</b>.',
+    pw_new: 'Neues Passwort (mind. 6 Zeichen)', pw_repeat: 'Wiederholen', save: 'Speichern',
+    out_title: 'Abgemeldet', out_text: 'Du wurdest von der Weboberfläche abgemeldet.', out_login: 'Erneut anmelden',
+    st_last: 'Letzte Bewegung', st_mode: 'Modus', st_ip: 'IP-Adresse', st_signal: 'Signal', st_time: 'Uhrzeit (UTC)', st_uptime: 'Laufzeit',
+    motion_on: 'Bewegung erkannt', motion_off: 'Keine Bewegung', ago: 'vor {s} s (Uhr noch nicht gestellt)',
+    connected: 'verbunden', not_connected: 'nicht verbunden', mode_setup: 'Setup-WLAN', mode_sta: 'WLAN-Client', not_synced: 'nicht synchronisiert',
+    days: 'T',
+    fail_title: 'Letzter WLAN-Fehler', fail_hint: 'Häufige Ursachen: falsches Passwort, 5-GHz-Netz, SSID-Schreibweise, zu schwaches Signal.', fail_clear: 'Protokoll löschen',
+    rest_title: 'REST-Schnittstelle', rest_status: 'JSON mit allen Statuswerten',
+    api_open: 'Lesezugriff ohne Passwort freigegeben.', api_auth: 'Zugriff mit HTTP Basic Auth (Benutzer admin).', api_pw: 'PASSWORT',
+    wifi: 'WLAN', wifi_ssid: 'SSID (nur 2,4 GHz)', password: 'Passwort', wifi_hint: 'Änderungen am WLAN starten das Gerät neu.',
+    mqtt_host: 'Broker (IP oder Hostname)', mqtt_user: 'Benutzer (optional)', mqtt_pass: 'Passwort (optional)',
+    mqtt_clear: 'Gespeichertes MQTT-Passwort löschen', mqtt_topic: 'Basis-Topic',
+    mqtt_hint: 'Publiziert: &lt;topic&gt;/motion (ON/OFF), /state (JSON), /status (online/offline). Alle retained.',
+    sys_title: 'Sensor & System', off_delay: 'Ruhezeit bis OFF (Sekunden)', pir_sens: 'PIR-Empfindlichkeit (1–100, Standard 50)', ntp: 'NTP-Server',
+    host_hint: 'Name im Router (DHCP). Änderung startet das Gerät neu.', api_public: 'REST-Status ohne Passwort abrufbar',
+    led_off: 'LED im Normalbetrieb ausschalten (sonst grün)', led_motion: 'LED bei Bewegung kurz orange aufleuchten lassen',
+    telnet: 'Telnet aktivieren (ohne Passwort, nur zur Fehlersuche)', pw_saved_ph: 'gespeichert – leer lassen = unverändert',
+    pw_title: 'Passwort der Weboberfläche', pw_change: 'Passwort ändern',
+    fw_hint: 'DCH-S150-Image (.bin) wählen: eine neue Mod-Version oder die Original-Firmware von D-Link. Das Image wird vor dem Schreiben vollständig geprüft.',
+    fw_upload: 'Hochladen und prüfen', fw_flash: 'Jetzt flashen', dev_title: 'Gerät', reboot: 'Neu starten',
+    saved: 'Gespeichert', save_err: 'Fehler beim Speichern', unreachable: 'Gerät nicht erreichbar',
+    rb_saved: 'Einstellungen gespeichert – Gerät startet neu',
+    rb_wifi_setup: 'Das Gerät verbindet sich jetzt mit dem WLAN „{ssid}“. Es erhält dort eine neue IP-Adresse (siehe Router); diese Seite kommt daher nicht zurück.',
+    rb_wifi: 'Bei geänderten WLAN-Daten kann sich die IP-Adresse ändern.',
+    rb_auto: 'Die Seite aktualisiert sich automatisch, sobald das Gerät wieder erreichbar ist.',
+    rb_slow: ' – das dauert länger als erwartet. Ist das Gerät evtl. im Setup-WLAN oder unter einer neuen IP?',
+    rb_back: 'Gerät ist wieder erreichbar', rb_confirm: 'Gerät jetzt neu starten?', rb_title: 'Gerät startet neu',
+    pw_done: 'Passwort gespeichert. Bitte im folgenden Dialog mit Benutzer „admin“ und dem neuen Passwort anmelden.',
+    fw_choose: 'Bitte zuerst eine Datei wählen.', fw_progress: 'Hochladen: {p} %', fw_uploading: 'Hochladen …',
+    fw_http: 'Fehler (HTTP {s})', fw_failed: 'Upload fehlgeschlagen.', fw_rejected: 'Abgelehnt: {e}',
+    fw_mod: 'Mod-Version {v}', fw_dlink: 'Original-Firmware von D-Link {v}', fw_unknown: 'Image ohne Versionsangabe',
+    fw_valid: 'Gültiges Image: {n}{b}{u}, {s} Bytes. Während des Flashens das Gerät nicht vom Strom trennen.',
+    fw_base: ' (Basis D-Link {v})', fw_old: ' – z. B. eine Mod-Version vor 1.3.4',
+    fw_confirm: '{n} jetzt schreiben? Das Gerät startet danach neu.', fw_writing: '{n} wird geschrieben',
+    fw_wait: 'Bitte das Gerät nicht vom Strom trennen. Schreiben und Neustart dauern etwa 2–3 Minuten.'
+  },
+  en: {
+    tab_status: 'Status', tab_settings: 'Settings', tab_admin: 'Admin', logout: 'Log out', lang_switch: 'Auf Deutsch umschalten',
+    setpw_title: 'Set password', setpw_text: 'Please set your own password for the web interface first. The user name stays <b>admin</b>.',
+    pw_new: 'New password (at least 6 characters)', pw_repeat: 'Repeat', save: 'Save',
+    out_title: 'Logged out', out_text: 'You have been logged out of the web interface.', out_login: 'Log in again',
+    st_last: 'Last motion', st_mode: 'Mode', st_ip: 'IP address', st_signal: 'Signal', st_time: 'Time (UTC)', st_uptime: 'Uptime',
+    motion_on: 'Motion detected', motion_off: 'No motion', ago: '{s} s ago (clock not set yet)',
+    connected: 'connected', not_connected: 'not connected', mode_setup: 'Setup Wi-Fi', mode_sta: 'Wi-Fi client', not_synced: 'not synchronized',
+    days: 'd',
+    fail_title: 'Last Wi-Fi error', fail_hint: 'Common causes: wrong password, 5 GHz network, SSID spelling, weak signal.', fail_clear: 'Clear log',
+    rest_title: 'REST interface', rest_status: 'JSON with all status values',
+    api_open: 'Read access without password is enabled.', api_auth: 'Access with HTTP Basic Auth (user admin).', api_pw: 'PASSWORD',
+    wifi: 'Wi-Fi', wifi_ssid: 'SSID (2.4 GHz only)', password: 'Password', wifi_hint: 'Changing the Wi-Fi settings reboots the device.',
+    mqtt_host: 'Broker (IP or host name)', mqtt_user: 'User (optional)', mqtt_pass: 'Password (optional)',
+    mqtt_clear: 'Delete stored MQTT password', mqtt_topic: 'Base topic',
+    mqtt_hint: 'Publishes: &lt;topic&gt;/motion (ON/OFF), /state (JSON), /status (online/offline). All retained.',
+    sys_title: 'Sensor & system', off_delay: 'Hold time until OFF (seconds)', pir_sens: 'PIR sensitivity (1–100, default 50)', ntp: 'NTP server',
+    host_hint: 'Name in the router (DHCP). Changing it reboots the device.', api_public: 'Allow REST status without password',
+    led_off: 'Turn LED off in normal operation (otherwise green)', led_motion: 'Flash LED orange briefly on motion',
+    telnet: 'Enable Telnet (no password, for debugging only)', pw_saved_ph: 'stored – leave empty to keep',
+    pw_title: 'Web interface password', pw_change: 'Change password',
+    fw_hint: 'Choose a DCH-S150 image (.bin): a new mod version or the original D-Link firmware. The image is fully verified before writing.',
+    fw_upload: 'Upload and verify', fw_flash: 'Flash now', dev_title: 'Device', reboot: 'Reboot',
+    saved: 'Saved', save_err: 'Error while saving', unreachable: 'Device not reachable',
+    rb_saved: 'Settings saved – device is rebooting',
+    rb_wifi_setup: 'The device now connects to the Wi-Fi “{ssid}” and gets a new IP address there (see your router), so this page will not come back.',
+    rb_wifi: 'The IP address may change after changing the Wi-Fi settings.',
+    rb_auto: 'This page refreshes automatically as soon as the device is reachable again.',
+    rb_slow: ' – this takes longer than expected. Is the device in setup Wi-Fi mode or at a new IP address?',
+    rb_back: 'Device is reachable again', rb_confirm: 'Reboot the device now?', rb_title: 'Device is rebooting',
+    pw_done: 'Password saved. Please log in with user “admin” and the new password in the following dialog.',
+    fw_choose: 'Please choose a file first.', fw_progress: 'Uploading: {p} %', fw_uploading: 'Uploading …',
+    fw_http: 'Error (HTTP {s})', fw_failed: 'Upload failed.', fw_rejected: 'Rejected: {e}',
+    fw_mod: 'mod version {v}', fw_dlink: 'original D-Link firmware {v}', fw_unknown: 'image without version information',
+    fw_valid: 'Valid image: {n}{b}{u}, {s} bytes. Do not unplug the device while flashing.',
+    fw_base: ' (based on D-Link {v})', fw_old: ' – e.g. a mod version older than 1.3.4',
+    fw_confirm: 'Write {n} now? The device reboots afterwards.', fw_writing: 'Writing {n}',
+    fw_wait: 'Do not unplug the device. Writing and rebooting take about 2–3 minutes.'
+  }
+};
+/* Fehlermeldungen des Geraets (deutsch) fuer die englische Oberflaeche */
+var ERR_EN = {
+  'Das WLAN-Passwort muss 8 bis 63 Zeichen lang sein.': 'The Wi-Fi password must be 8 to 63 characters long.',
+  'Die Einstellungen konnten nicht gespeichert werden.': 'The settings could not be saved.',
+  'Bitte zuerst ein Passwort festlegen.': 'Please set a password first.',
+  'Das Passwort muss mindestens 6 Zeichen lang sein.': 'The password must be at least 6 characters long.',
+  'Die Passwoerter stimmen nicht ueberein.': 'The passwords do not match.',
+  'Ein Doppelpunkt ist im Passwort nicht erlaubt.': 'A colon is not allowed in the password.',
+  'Das Passwort konnte nicht gespeichert werden.': 'The password could not be saved.',
+  'Bitte zuerst eine Firmware-Datei hochladen und pruefen lassen.': 'Please upload and verify a firmware file first.',
+  'Dateigroesse ungueltig': 'invalid file size', 'zu wenig Speicher': 'not enough memory', 'Datei zu klein': 'file too small',
+  'kein DCH-S150-Firmware-Image': 'not a DCH-S150 firmware image',
+  'Header-Laengen stimmen nicht (Datei unvollstaendig?)': 'header lengths do not match (incomplete file?)',
+  'unerwartete Partitionsaufteilung': 'unexpected partition layout',
+  'Image zu gross fuer die Flash-Partitionen': 'image too large for the flash partitions',
+  'Pruefsumme falsch': 'wrong checksum',
+  'kein gueltiger Kernel (uImage) im Image': 'no valid kernel (uImage) in the image',
+  'kein gueltiges Root-Dateisystem (SquashFS) im Image': 'no valid root file system (SquashFS) in the image'
+};
+var lang = 'de';
+try { lang = localStorage.getItem('lang') || ''; } catch (e) { lang = ''; }
+if (!L[lang]) lang = /^de\b/i.test(navigator.language || '') ? 'de' : 'en';
+
+function T(k, v) {
+  var s = (L[lang] && L[lang][k]) || L.de[k] || k;
+  if (v) Object.keys(v).forEach(function (n) { s = s.split('{' + n + '}').join(v[n]); });
+  return s;
+}
+function E(msg) { return lang === 'en' && ERR_EN[msg] ? ERR_EN[msg] : msg; }
+function applyLang() {
+  document.documentElement.lang = lang;
+  Array.prototype.forEach.call(document.querySelectorAll('[data-i18n]'), function (e) { e.textContent = T(e.dataset.i18n); });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-i18n-html]'), function (e) { e.innerHTML = T(e.dataset.i18nHtml); });
+  var lo = $('#b-logout'); lo.title = T('logout'); lo.setAttribute('aria-label', T('logout'));
+  var lb = $('#b-lang'); lb.title = T('lang_switch'); lb.setAttribute('aria-label', T('lang_switch'));
+  $('#flag-en').classList.toggle('hide', lang === 'en');   /* Flagge zeigt die Sprache, zu der umgeschaltet wird */
+  $('#flag-de').classList.toggle('hide', lang === 'de');
+  fillPlaceholders(); renderStatus();
+}
+$('#b-lang').onclick = function () {
+  lang = lang === 'de' ? 'en' : 'de';
+  try { localStorage.setItem('lang', lang); } catch (e) {}
+  applyLang();
+};
+
+function toast(msg, err) {
+  var t = $('#toast'); t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
+  clearTimeout(t._h); t._h = setTimeout(function () { t.className = ''; }, 3500);
+}
+function api(path, opt) {
+  return fetch(path, Object.assign({ cache: 'no-store' }, opt || {})).then(function (r) {
+    if (r.status === 401) { location.reload(); throw new Error('auth'); }
+    return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; });
+  });
+}
+function post(path, data) {
+  return api(path, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                     body: new URLSearchParams(data || {}).toString() });
+}
+function formData(f) {
+  var d = {};
+  Array.prototype.forEach.call(f.elements, function (e) {
+    if (!e.name) return;
+    if (e.type === 'checkbox') d[e.name] = e.checked ? '1' : '0'; else d[e.name] = e.value;
+  });
+  return d;
+}
+function dur(s) {
+  var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return (d ? d + ' ' + T('days') + ' ' : '') + (d || h ? h + ' h ' : '') + m + ' min';
+}
+
+/* ---------- Tabs ---------- */
+function show(tab) {
+  var main = ['status', 'settings', 'admin'].indexOf(tab) >= 0;
+  ['setpw', 'out', 'status', 'settings', 'admin'].forEach(function (t) { $('#t-' + t).classList.toggle('hide', t !== tab); });
+  Array.prototype.forEach.call(document.querySelectorAll('#tabs button'), function (b) { b.classList.toggle('on', b.dataset.t === tab); });
+  $('#tabs').classList.toggle('hide', !main);
+  $('#b-logout').classList.toggle('hide', !main);
+  $('#hdr').classList.toggle('hide', !main);
+}
+Array.prototype.forEach.call(document.querySelectorAll('#tabs button'), function (b) {
+  b.onclick = function () { show(b.dataset.t); if (b.dataset.t === 'settings') loadConfig(); };
+});
+
+/* ---------- Status ---------- */
+function renderStatus() {
+  $('#s-dot').classList.toggle('on', !!st.motion);
+  $('#s-motion').textContent = st.motion ? T('motion_on') : T('motion_off');
+  $('#s-last').textContent = st.last_motion ? st.last_motion.replace('T', ' ').replace('Z', '') :
+    (st.seconds_since_motion != null ? T('ago', { s: st.seconds_since_motion }) : '-');
+  var m = $('#s-mqtt'); m.textContent = st.mqtt_connected ? T('connected') : T('not_connected');
+  m.className = st.mqtt_connected ? 'ok' : 'bad';
+  $('#s-mode').textContent = st.mode === 'setup' ? T('mode_setup') : T('mode_sta');
+  $('#s-ip').textContent = st.ip || '-';
+  $('#s-rssi').textContent = st.rssi != null ? st.rssi + ' dBm' : '-';
+  $('#s-time').textContent = st.time ? st.time.replace('T', ' ').replace('Z', '') : T('not_synced');
+  $('#s-up').textContent = dur(st.uptime || 0);
+  $('#s-host').textContent = st.hostname || '-';
+  $('#s-ver').textContent = st.version || '-';
+  $('#hdr').textContent = (st.hostname || '') + (st.ip ? ' · ' + st.ip : '');
+  var base = location.protocol + '//' + (st.ip && st.mode !== 'setup' ? st.ip : location.host);
+  $('#s-curl').textContent = (cfg.api_public ? 'curl ' : 'curl -u admin:' + T('api_pw') + ' ') + base + '/api/status';
+  $('#s-apiauth').textContent = cfg.api_public ? T('api_open') : T('api_auth');
+}
+function loadStatus() {
+  return api('/api/status').then(function (j) { st = j; renderStatus(); return j; });
+}
+function poll() {
+  clearTimeout(timer);
+  if (!busy && !document.hidden) loadStatus().catch(function () {});
+  timer = setTimeout(poll, 2000);
+}
+
+/* ---------- Einstellungen ---------- */
+function fillPlaceholders() {
+  var f = $('#f-cfg');
+  f.elements.wifi_psk.placeholder = cfg.has_wifi_psk ? T('pw_saved_ph') : '';
+  f.elements.mqtt_pass.placeholder = cfg.has_mqtt_pass ? T('pw_saved_ph') : '';
+}
+function loadConfig() {
+  return api('/api/config').then(function (c) {
+    if (c.error === 'password_required') { show('setpw'); return; }
+    cfg = c;
+    var f = $('#f-cfg');
+    ['wifi_ssid', 'mqtt_host', 'mqtt_port', 'mqtt_user', 'mqtt_topic', 'off_delay', 'pir_sens', 'ntp_server', 'hostname']
+      .forEach(function (k) { f.elements[k].value = c[k] == null ? '' : c[k]; });
+    f.elements.wifi_psk.value = ''; f.elements.mqtt_pass.value = ''; f.elements.mqtt_pass_clear.checked = false;
+    ['api_public', 'telnet', 'led_off', 'led_motion'].forEach(function (k) { f.elements[k].checked = !!c[k]; });
+    fillPlaceholders();
+    $('#s-failbox').classList.toggle('hide', !c.wifi_fail_log);
+    $('#s-fail').textContent = c.wifi_fail_log || '';
+    renderStatus();
+  });
+}
+$('#f-cfg').onsubmit = function (e) {
+  e.preventDefault();
+  var b = $('#b-save'); b.disabled = true;
+  var wasSetup = st.mode === 'setup';
+  post('/api/config', formData(this)).then(function (r) {
+    b.disabled = false;
+    if (!r.ok) return toast(E(r.error) || T('save_err'), true);
+    if (r.reboot) {
+      waitReboot(T('rb_saved'), 180,
+        r.wifi_changed ? (wasSetup ? T('rb_wifi_setup', { ssid: $('#f-cfg').elements.wifi_ssid.value }) : T('rb_wifi')) : '');
+    } else { toast(T('saved')); loadConfig(); }
+  }).catch(function () { b.disabled = false; toast(T('unreachable'), true); });
+};
+
+/* ---------- Passwort ---------- */
+function pwSubmit(e) {
+  e.preventDefault();
+  var f = this;
+  post('/api/password', formData(f)).then(function (r) {
+    if (!r.ok) return toast(E(r.error), true);
+    f.reset();
+    alert(T('pw_done'));
+    location.reload();
+  });
+}
+$('#f-pw').onsubmit = pwSubmit;
+$('#f-setpw').onsubmit = pwSubmit;
+
+/* ---------- Abmelden ---------- */
+$('#b-logout').onclick = function () {
+  busy = true; clearTimeout(timer);
+  var x = new XMLHttpRequest();
+  x.open('GET', '/api/logout', true, 'logout', 'logout-' + Date.now());
+  x.onloadend = function () { show('out'); history.replaceState(null, '', '/'); };
+  x.send();
+};
+
+/* ---------- Neustart / Warten ---------- */
+function waitReboot(title, maxSec, note) {
+  busy = true;
+  var prevUp = st.uptime || 1e9, down = false, t0 = Date.now(), done = false;
+  $('#m-title').textContent = title; $('#m-text').textContent = note || T('rb_auto');
+  $('#modal').classList.remove('hide');
+  var tick = setInterval(function () {
+    var s = Math.round((Date.now() - t0) / 1000);
+    $('#m-time').textContent = s + ' s' + (s > maxSec ? T('rb_slow') : '');
+  }, 1000);
+  function check() {
+    if (done) return;
+    fetch('/api/status', { cache: 'no-store' }).then(function (r) {
+      if (r.status === 401) { location.reload(); return; }
+      return r.json();
+    }).then(function (j) {
+      if (!j) return;
+      if (down || j.uptime < prevUp) finish(j); else setTimeout(check, 2000);
+    }).catch(function () { down = true; setTimeout(check, 2000); });
+  }
+  function finish(j) {
+    done = true; clearInterval(tick); busy = false; st = j;
+    $('#modal').classList.add('hide');
+    toast(T('rb_back'));
+    loadConfig(); renderStatus();
+  }
+  setTimeout(check, 4000);
+}
+$('#b-reboot').onclick = function () {
+  if (!confirm(T('rb_confirm'))) return;
+  post('/api/reboot').then(function () { waitReboot(T('rb_title'), 120); });
+};
+$('#b-clearlog').onclick = function () { post('/api/clearlog').then(function () { loadConfig(); }); };
+
+/* ---------- Firmware ---------- */
+function fwName() {
+  if (!fw) return '';
+  return fw.kind === 'mod' ? T('fw_mod', { v: fw.mod_version }) : fw.kind === 'dlink' ? T('fw_dlink', { v: fw.version }) : T('fw_unknown');
+}
+$('#b-upload').onclick = function () {
+  var f = $('#fw').files[0], m = $('#fwmsg');
+  $('#b-flash').classList.add('hide'); fw = null;
+  if (!f) { m.textContent = T('fw_choose'); return; }
+  var x = new XMLHttpRequest();
+  x.open('POST', '/api/upload'); x.setRequestHeader('Content-Type', 'application/octet-stream');
+  x.upload.onprogress = function (e) { if (e.lengthComputable) m.textContent = T('fw_progress', { p: Math.round(e.loaded * 100 / e.total) }); };
+  x.onload = function () {
+    var r; try { r = JSON.parse(x.responseText); } catch (e) { m.textContent = T('fw_http', { s: x.status }); return; }
+    if (r.ok) {
+      fw = r;
+      m.textContent = T('fw_valid', { n: fwName(), b: r.kind !== 'dlink' ? T('fw_base', { v: r.version }) : '',
+                                     u: r.kind === 'unknown' ? T('fw_old') : '', s: r.size });
+      $('#b-flash').classList.remove('hide');
+    } else m.textContent = T('fw_rejected', { e: E(r.error) });
+  };
+  x.onerror = function () { m.textContent = T('fw_failed'); };
+  m.textContent = T('fw_uploading'); x.send(f);
+};
+$('#b-flash').onclick = function () {
+  if (!confirm(T('fw_confirm', { n: fwName() }))) return;
+  post('/api/flash').then(function (r) {
+    if (!r.ok) return toast(E(r.error), true);
+    $('#b-flash').classList.add('hide'); $('#fwmsg').textContent = '';
+    waitReboot(T('fw_writing', { n: fwName() }), 300, T('fw_wait'));
+  });
+};
+
+/* ---------- Start ---------- */
+applyLang();
+loadStatus().then(function (s) {
+  if (!s.pass_changed) { show('setpw'); return; }
+  show('status');
+  loadConfig();
+  poll();
+}).catch(function () { toast(T('unreachable'), true); });
+document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
+</script>
+</body>
+</html>

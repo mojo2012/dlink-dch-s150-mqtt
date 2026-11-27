@@ -11,11 +11,13 @@ Image-Aufbau:
     0x30 16s     Version, z.B. "1.23.01"
     0x40  8s     Region "Default"
   Payload: uImage (Kernel) | Padding | SquashFS 4.0 (lzma, 128 KiB Bloecke), auf 4 KiB aufgefuellt
+  Mod-Images tragen direkt hinter dem SquashFS (im Fuellbereich, vom Kernel ignoriert) die Markierung
+  "DCHMOD:<version>\0". Der Header behaelt die Version der D-Link-Basisfirmware.
 
 Befehle:
   dchpack.py info   <image>
   dchpack.py unpack <image> <verzeichnis>
-  dchpack.py pack   <original-image> <rootfs-verzeichnis> <neues-image>
+  dchpack.py pack   <original-image> <rootfs-verzeichnis> <neues-image> [--mod-version X]
   dchpack.py diff   <image-a> <image-b>      (Dateiliste vergleichen)
 
 Laeuft ohne root-Rechte: Geraetedateien (/dev/*) werden beim Packen aus dem
@@ -54,6 +56,19 @@ def build(hdr_tmpl, kernel, rootfs):
     return bytes(hdr) + payload
 
 
+MOD_MARK = b'DCHMOD:'
+
+
+def mod_version(rootfs):
+    """Mod-Version aus der Markierung hinter dem SquashFS, sonst None."""
+    if len(rootfs) < 48:
+        return None
+    used = struct.unpack_from('<Q', rootfs, 40)[0]
+    if rootfs[used:used + len(MOD_MARK)] != MOD_MARK:
+        return None
+    return rootfs[used + len(MOD_MARK):].split(b'\0', 1)[0].decode(errors='replace')
+
+
 def sqfs_listing(sqfs_path):
     out = subprocess.run(['unsquashfs', '-lls', '-d', '', sqfs_path],
                          capture_output=True, text=True, check=True).stdout
@@ -85,7 +100,9 @@ def device_nodes(sqfs_path):
 def cmd_info(a):
     hdr, k, r = parse(a.image)
     ver = hdr[0x30:0x40].rstrip(b'\0').decode(errors='replace')
-    print(f'Version {ver}, Kernel {len(k):#x} Bytes, Root-FS {len(r):#x} Bytes, Pruefsumme OK')
+    mv = mod_version(r)
+    print(f'Basisversion {ver}, ' + (f'Mod-Version {mv}, ' if mv else 'keine Mod-Markierung, ') +
+          f'Kernel {len(k):#x} Bytes, Root-FS {len(r):#x} Bytes, Pruefsumme OK')
 
 
 def cmd_unpack(a):
@@ -123,6 +140,10 @@ def cmd_pack(a):
                         '-pf', pseudo], check=True, stdout=subprocess.DEVNULL)
         rootfs = open(sq, 'rb').read()
         new_devs = device_nodes(sq)
+    if a.mod_version:
+        used = struct.unpack_from('<Q', rootfs, 40)[0]
+        rootfs = rootfs[:used] + MOD_MARK + a.mod_version.encode()[:24] + b'\0'
+        rootfs += b'\0' * ((-len(rootfs)) % 4096)
     if sorted(new_devs) != sorted(devs):
         die('Geraetedateien im neuen Image weichen vom Original ab')
     if len(rootfs) > ROOTFS_PART_MAX or len(kernel) + len(rootfs) > FW_PART_MAX:
@@ -163,7 +184,8 @@ def main():
     sp = ap.add_subparsers(dest='cmd', required=True)
     p = sp.add_parser('info'); p.add_argument('image'); p.set_defaults(f=cmd_info)
     p = sp.add_parser('unpack'); p.add_argument('image'); p.add_argument('dir'); p.set_defaults(f=cmd_unpack)
-    p = sp.add_parser('pack'); p.add_argument('original'); p.add_argument('rootdir'); p.add_argument('output'); p.set_defaults(f=cmd_pack)
+    p = sp.add_parser('pack'); p.add_argument('original'); p.add_argument('rootdir'); p.add_argument('output')
+    p.add_argument('--mod-version'); p.set_defaults(f=cmd_pack)
     p = sp.add_parser('diff'); p.add_argument('a'); p.add_argument('b'); p.set_defaults(f=cmd_diff)
     a = ap.parse_args(); a.f(a)
 

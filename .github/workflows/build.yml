@@ -10,8 +10,9 @@ jobs:
       - name: Daemon fuer MIPS bauen
         run: |
           mkdir -p build
+          python3 tools/embed.py src/ui.html APP_HTML > build/ui_html.h
           python3 -m ziglang cc -target mips-linux-musleabi -mcpu=mips32r2 -msoft-float -static -Os -s \
-            -DVERSION="\"$(cat VERSION)\"" -o build/dchmqttd src/dchmqttd.c
+            -DVERSION="\"$(cat VERSION)\"" -Ibuild -o build/dchmqttd src/dchmqttd.c
           file build/dchmqttd
       - name: Startet unter QEMU
         run: |
